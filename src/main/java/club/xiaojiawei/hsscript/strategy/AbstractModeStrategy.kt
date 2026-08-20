@@ -5,6 +5,7 @@ import club.xiaojiawei.hsscript.interfaces.closer.ScheduledCloser
 import club.xiaojiawei.hsscript.status.Mode
 import club.xiaojiawei.hsscript.status.TaskManager
 import club.xiaojiawei.hsscriptbase.interfaces.ModeStrategy
+import club.xiaojiawei.hsscriptbase.util.RandomUtil
 import club.xiaojiawei.hsscriptbase.util.isFalse
 import java.util.*
 import java.util.concurrent.ScheduledFuture
@@ -69,8 +70,22 @@ abstract class AbstractModeStrategy<T> : ModeStrategy<T> {
             TaskManager.addTask(this)
         }
 
-        const val INTERVAL_TIME: Long = 5000
-        const val DELAY_TIME: Long = 1000
+        fun randomizedModeEntryDelay(): Long = RandomUtil.getModeEntryDelay()
+
+        fun randomizedModeEntryInterval(): Long = RandomUtil.getModeEntryInterval()
+
+        /**
+         * Randomized schedule values for mode-transition cleanup actions.
+         * A zero legacy delay becomes a short human pause instead of a fixed
+         * immediate click; positive values retain their old center point.
+         */
+        fun randomizedTaskDelay(centerMillis: Long): Long {
+            if (centerMillis <= 0L) return RandomUtil.getRandom(100, 500).toLong()
+            return RandomUtil.getInteractionDelay(centerMillis.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()).toLong()
+        }
+
+        fun randomizedTaskInterval(centerMillis: Long): Long =
+            randomizedTaskDelay(centerMillis)
 
         private var wantEnterTasks: MutableList<ScheduledFuture<*>> = Collections.synchronizedList(mutableListOf())
         private var enteredTasks: MutableList<ScheduledFuture<*>> = Collections.synchronizedList(mutableListOf())

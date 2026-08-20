@@ -23,6 +23,7 @@ import club.xiaojiawei.hsscriptbase.config.log
 import club.xiaojiawei.hsscriptbase.enums.StepEnum
 import club.xiaojiawei.hsscriptbase.enums.WarPhaseEnum
 import club.xiaojiawei.hsscriptbase.interfaces.PhaseStrategy
+import club.xiaojiawei.hsscriptbase.util.RandomUtil
 import club.xiaojiawei.hsscriptbase.util.isTrue
 import club.xiaojiawei.hsscriptcardsdk.status.WAR
 import java.io.IOException
@@ -40,21 +41,25 @@ abstract class AbstractPhaseStrategy : PhaseStrategy {
         dealing = true
         try {
             beforeDeal()
-            dealLog(line)
-            afterDeal()
+            afterDeal(dealLog(line))
         } finally {
             dealing = false
         }
     }
 
-    private fun dealLog(line: String) {
+    private fun dealLog(line: String): Boolean {
         val logFile = PowerLogListener.logFile
-        logFile ?: return
+        logFile ?: return false
         var l: String? = line
-        while (WorkTimeListener.working) {
+        // A phase handler may consume the tail of the file while it waits for
+        // the next state transition. Bound one pass so one malformed or very
+        // large power-log burst cannot monopolize the listener forever.
+        val deadlineNanos = System.nanoTime() + 2_000_000_000L
+        var processedLines = 0
+        while (WorkTimeListener.working && processedLines++ < 2_000 && System.nanoTime() < deadlineNanos) {
             try {
                 if (l == null) {
-                    SystemUtil.delay(100)
+                    SystemUtil.delay(RandomUtil.getInteractionDelay(100))
                 } else if (isRelevance(l)) {
                     if (log.isDebugEnabled()) {
                         log.debug { l }
@@ -64,31 +69,31 @@ abstract class AbstractPhaseStrategy : PhaseStrategy {
                                 l, dealTagChange(l)
                             ) || war.currentTurnStep == StepEnum.FINAL_GAMEOVER
                         ) {
-                            break
+                            return true
                         }
                     } else if (l.contains(SHOW_ENTITY)) {
                         if (dealShowEntityThenIsOver(l, dealShowEntity(l, logFile))) {
-                            break
+                            return true
                         }
                     } else if (l.contains(FULL_ENTITY)) {
                         if (dealFullEntityThenIsOver(l, dealFullEntity(l, logFile))) {
-                            break
+                            return true
                         }
                     } else if (l.contains(CHANGE_ENTITY)) {
                         if (dealChangeEntityThenIsOver(l, dealChangeEntity(l, logFile))) {
-                            break
+                            return true
                         }
                     } else if (l.contains(BLOCK_TYPE) || l.contains(BLOCK_START_NULL)) {
                         if (dealBlockIsOver(l, PowerLogUtil.dealBlock(l))) {
-                            break
+                            return true
                         }
                     } else if (l.contains(BLOCK_END) || l.contains(BLOCK_END_NULL)) {
                         if (dealBlockEndIsOver(l, PowerLogUtil.dealBlockEnd(l))) {
-                            break
+                            return true
                         }
                     } else {
                         if (dealOtherThenIsOver(l)) {
-                            break
+                            return true
                         }
                     }
                 }
@@ -97,6 +102,7 @@ abstract class AbstractPhaseStrategy : PhaseStrategy {
                 throw RuntimeException(e)
             }
         }
+        return false
     }
 
     protected fun beforeDeal() {
@@ -105,9 +111,13 @@ abstract class AbstractPhaseStrategy : PhaseStrategy {
         }
     }
 
-    protected fun afterDeal() {
+    protected fun afterDeal(phaseTransitionDetected: Boolean) {
         WarPhaseEnum.find(this)?.let {
-            log.info { it.comment + " -> 结束" }
+            if (phaseTransitionDetected) {
+                log.info { it.comment + " -> 阶段转换已确认" }
+            } else {
+                log.info { it.comment + "本次日志批处理结束，等待新的阶段事件" }
+            }
         }
     }
 

@@ -44,8 +44,8 @@ object AdventureModeStrategy : AbstractModeStrategy<Any?>() {
                         cancelAllWantEnterTasks()
                     }
                 },
-                DELAY_TIME,
-                INTERVAL_TIME,
+                randomizedModeEntryDelay(),
+                randomizedModeEntryInterval(),
                 TimeUnit.MILLISECONDS,
             ),
         )
@@ -89,8 +89,8 @@ object AdventureModeStrategy : AbstractModeStrategy<Any?>() {
                                 cancelAllEnteredTasks()
                             }
                         },
-                        0,
-                        1000,
+                        randomizedTaskDelay(500),
+                        randomizedTaskInterval(1000),
                         TimeUnit.MILLISECONDS,
                     ),
                 )

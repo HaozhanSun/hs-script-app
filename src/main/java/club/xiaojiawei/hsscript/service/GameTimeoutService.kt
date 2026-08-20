@@ -71,6 +71,10 @@ object GameTimeoutService : Service<Int>() {
     }
 
     override fun execStart(): Boolean {
+        if (System.getProperty("hs.script.e2e") == "true") {
+            log.info { "E2E运行：禁用游戏响应超时重启器，避免测试期间重置真实对局" }
+            return true
+        }
         thread =
             Thread {
                 try {

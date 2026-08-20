@@ -13,6 +13,7 @@ import club.xiaojiawei.hsscriptbase.config.EXTRA_THREAD_POOL
 import club.xiaojiawei.hsscriptbase.config.LAUNCH_PROGRAM_THREAD_POOL
 import club.xiaojiawei.hsscriptbase.config.log
 import club.xiaojiawei.hsscriptbase.enums.ModeEnum
+import club.xiaojiawei.hsscriptbase.util.RandomUtil
 import club.xiaojiawei.hsscriptbase.util.isFalse
 import com.sun.jna.platform.win32.User32
 import com.sun.jna.platform.win32.WinDef.HWND
@@ -51,7 +52,7 @@ class GameStarter : AbstractStarter() {
                                 GameUtil.killLoginPlatform()
                                 GameUtil.killPlatform()
                                 StarterConfig.starter.start()
-                            }, 1, TimeUnit.SECONDS)
+                                }, RandomUtil.getInteractionDelay(1000).toLong(), TimeUnit.MILLISECONDS)
                             stopTask()
                             break
                         }
@@ -80,12 +81,12 @@ class GameStarter : AbstractStarter() {
                                 }
                                 startupModeEnum.exec()
                             }
-                            Thread.sleep(500)
+                            SystemUtil.delay(RandomUtil.getInteractionDelay(500))
                         }
                     } while (false)
                 },
-                100,
-                500,
+                RandomUtil.getInteractionDelay(100).toLong(),
+                RandomUtil.getInteractionDelay(500).toLong(),
                 TimeUnit.MILLISECONDS,
             ),
         )
@@ -108,7 +109,7 @@ class GameStarter : AbstractStarter() {
                     if (count++ > 15) {
                         return@go
                     }
-                    Thread.sleep(1000)
+                    SystemUtil.delay(RandomUtil.getInteractionDelay(1000))
                 }
                 GameUtil.killPlatform()
             }
@@ -133,9 +134,11 @@ class GameStarter : AbstractStarter() {
         ScriptStatus.platformHWND = GameUtil.findPlatformHWND()
         GameUtil.updateGameRect()
         go {
-            Thread.sleep(3000)
+            SystemUtil.delay(RandomUtil.getInteractionDelay(3000))
             GameUtil.updateGameRect()
-            ConfigUtil.getBoolean(ConfigEnum.UPDATE_GAME_WINDOW).isFalse {
+            if (!ConfigUtil.getBoolean(ConfigEnum.UPDATE_GAME_WINDOW) &&
+                System.getProperty("hs.script.e2e") != "true"
+            ) {
                 CSystemDll.INSTANCE.limitWindowResize(gameHWND, true)
             }
         }

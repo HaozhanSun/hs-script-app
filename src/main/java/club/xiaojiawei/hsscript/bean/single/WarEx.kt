@@ -170,11 +170,14 @@ object WarEx {
     }
 
     @Synchronized
-    fun endWar() {
+    fun endWar(resultOverride: Boolean? = null) {
         inWar = false
         war.run {
             me.safeRun {
-                isWin = printResult()
+                isWin = resultOverride ?: printResult()
+                if (resultOverride != null) {
+                    log.info { "本局游戏胜负采用Power.log最终PLAYSTATE：${if (isWin) "WON" else "LOST"}" }
+                }
             }
             endTime = if (startTime == 0L) 0 else System.currentTimeMillis()
             val time = (endTime - startTime) / 1000 / 60

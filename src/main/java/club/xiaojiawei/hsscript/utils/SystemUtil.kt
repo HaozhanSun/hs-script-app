@@ -15,6 +15,8 @@ import club.xiaojiawei.hsscript.enums.RegCommonNameEnum
 import club.xiaojiawei.hsscript.enums.WindowEnum
 import club.xiaojiawei.hsscript.initializer.ServiceInitializer
 import club.xiaojiawei.hsscript.status.PauseStatus
+import club.xiaojiawei.hsscript.status.E2ETrace
+import club.xiaojiawei.hsscript.status.LifecycleTrace
 import club.xiaojiawei.hsscript.utils.SystemUtil.delay
 import club.xiaojiawei.hsscriptbase.bean.LRunnable
 import club.xiaojiawei.hsscriptbase.config.log
@@ -156,7 +158,7 @@ object SystemUtil {
         ROBOT.keyPress(KeyEvent.VK_CONTROL)
         sendKey(KeyEvent.VK_A)
         ROBOT.keyRelease(KeyEvent.VK_CONTROL)
-        delay(200)
+        delay(RandomUtil.getInteractionDelay(200))
         sendKey(KeyEvent.VK_DELETE)
     }
 
@@ -185,7 +187,7 @@ object SystemUtil {
                 log.error { "显示窗口异常，错误代码：" + Kernel32.INSTANCE.GetLastError() }
                 return false
             }
-            delay(200)
+            delay(RandomUtil.getInteractionDelay(200))
         }
         return true
     }
@@ -353,10 +355,22 @@ object SystemUtil {
      * 关闭本软件
      */
     fun shutdownSoft() {
+        LifecycleTrace.mark("shutdown-request thread=${Thread.currentThread().name}")
+        // The automated E2E runner must not be terminated before it has
+        // recorded a script-controlled game result.  This guard also makes
+        // an unexpected shutdown request observable instead of turning into
+        // a silent watchdog restart.
+        if (System.getProperty("hs.script.e2e") == "true" && !E2ETrace.resultRecorded) {
+            val message = "E2E_SHUTDOWN_BLOCKED pid=${ProcessHandle.current().pid()} thread=${Thread.currentThread().name}"
+            System.err.println(message)
+            log.warn { message }
+            return
+        }
         runCatching {
             WindowUtil.hideAllStage(true)
         }
         log.info { "准备关闭软件..." }
+        LifecycleTrace.stop("shutdownSoft")
         runCatching {
             PauseStatus.isPause = true
         }

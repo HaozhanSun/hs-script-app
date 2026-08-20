@@ -35,6 +35,10 @@ class ExceptionListenStarter : AbstractStarter() {
 
     override fun execStart() {
         closeListener()
+        if (System.getProperty("hs.script.e2e") == "true") {
+            log.info { "E2E运行：禁用空闲重启器，避免匹配等待阶段重启真实对局" }
+            return
+        }
         log.info { "开始监听异常情况" }
         Core.lastActiveTime = System.currentTimeMillis()
         errorScheduledFuture = LISTEN_LOG_THREAD_POOL.scheduleWithFixedDelay({

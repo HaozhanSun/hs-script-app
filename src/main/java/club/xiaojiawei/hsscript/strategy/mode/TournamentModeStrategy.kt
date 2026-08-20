@@ -17,6 +17,7 @@ import club.xiaojiawei.hsscriptbase.config.EXTRA_THREAD_POOL
 import club.xiaojiawei.hsscriptbase.config.log
 import club.xiaojiawei.hsscriptbase.enums.ModeEnum
 import club.xiaojiawei.hsscriptbase.enums.RunModeEnum
+import club.xiaojiawei.hsscriptbase.util.RandomUtil
 import club.xiaojiawei.hsscriptstrategysdk.DeckStrategy
 import java.util.concurrent.TimeUnit
 
@@ -27,6 +28,11 @@ import java.util.concurrent.TimeUnit
  */
 object TournamentModeStrategy : AbstractModeStrategy<Any?>() {
     val START_RECT: GameRect by lazy { GameRect(0.2586, 0.3459, 0.2706, 0.3794) }
+
+    /** 自动补全不完整套牌确认按钮（新版套牌选择页） */
+    val COMPLETE_DECK_CONFIRM_RECT: GameRect by lazy {
+        GameRect(-0.1200, -0.0135, 0.0530, 0.1080)
+    }
 
     val ERROR_RECT: GameRect by lazy { GameRect(-0.0397, 0.0325, 0.0856, 0.1249) }
 
@@ -55,12 +61,16 @@ object TournamentModeStrategy : AbstractModeStrategy<Any?>() {
     val CANCEL_RECT: GameRect by lazy { GameRect(-0.0251, 0.0530, 0.3203, 0.3802) }
 
     override fun wantEnter() {
+        val seed = RandomUtil.rerollSeed()
+        log.info { "本局共享随机种子：$seed" }
         addWantEnterTask(
             EXTRA_THREAD_POOL.scheduleWithFixedDelay(
                 LRunnable {
+                    log.info { "模式入口轮询：当前模式=${Mode.currMode}，暂停=${PauseStatus.isPause}" }
                     if (PauseStatus.isPause) {
                         cancelAllWantEnterTasks()
                     } else if (Mode.currMode == ModeEnum.HUB) {
+                        log.info { "点击传统对战入口" }
                         TOURNAMENT_MODE_RECT.lClick()
                     } else if (Mode.currMode == ModeEnum.GAME_MODE) {
                         cancelAllWantEnterTasks()
@@ -69,8 +79,8 @@ object TournamentModeStrategy : AbstractModeStrategy<Any?>() {
                         cancelAllWantEnterTasks()
                     }
                 },
-                DELAY_TIME.toLong(),
-                INTERVAL_TIME.toLong(),
+                randomizedModeEntryDelay(),
+                randomizedModeEntryInterval(),
                 TimeUnit.MILLISECONDS,
             ),
         )
@@ -183,6 +193,18 @@ object TournamentModeStrategy : AbstractModeStrategy<Any?>() {
     fun startMatching() {
         log.info { "开始匹配" }
         START_RECT.lClick()
+        // Hearthstone may show a modal when the selected deck is missing cards.
+        // The green confirmation is harmless when the modal is absent and
+        // prevents the matchmaking flow from stopping at that modal.
+        SystemUtil.delayLong()
+        log.info { "尝试确认自动补全套牌弹窗" }
+        COMPLETE_DECK_CONFIRM_RECT.lClick()
+        SystemUtil.delayShortMedium()
+        log.info { "重试确认自动补全套牌弹窗" }
+        COMPLETE_DECK_CONFIRM_RECT.lClick()
+        SystemUtil.delayShortMedium()
+        log.info { "确认补全后再次点击开始" }
+        START_RECT.lClick()
         generateTimer()
     }
 
@@ -191,6 +213,11 @@ object TournamentModeStrategy : AbstractModeStrategy<Any?>() {
      */
     private fun generateTimer() {
         cancelAllEnteredTasks()
+        val matchMaximumTime = if (System.getProperty("hs.script.e2e") == "true") {
+            minOf(ConfigUtil.getLong(ConfigEnum.MATCH_MAXIMUM_TIME), 45L)
+        } else {
+            ConfigUtil.getLong(ConfigEnum.MATCH_MAXIMUM_TIME)
+        }
         addEnteredTask(
             EXTRA_THREAD_POOL.schedule(
                 LRunnable {
@@ -206,10 +233,12 @@ object TournamentModeStrategy : AbstractModeStrategy<Any?>() {
                         ERROR_RECT.lClick()
                         SystemUtil.delayShort()
                         reconnectAction()
+                        val seed = RandomUtil.rerollSeed()
+                        log.info { "重新匹配，共享随机种子：$seed" }
                         afterEnter(null)
                     }
                 },
-                ConfigUtil.getLong(ConfigEnum.MATCH_MAXIMUM_TIME),
+                matchMaximumTime,
                 TimeUnit.SECONDS,
             ),
         )

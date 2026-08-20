@@ -273,18 +273,26 @@ class MainController : MainView() {
 
         //        暂停状态监听
         PauseStatus.addChangeListener { _, _, t1: Boolean ->
-            if (t1) {
-                pauseToggleGroup.selectToggle(pauseButton)
-            } else {
-                pauseToggleGroup.selectToggle(startButton)
+            // PauseStatus is intentionally changed by worker threads.  The
+            // controls belong to JavaFX's application thread; mutating the
+            // ToggleGroup directly here throws an IllegalStateException and
+            // can leave the process looking like it closed by itself.
+            runUI {
+                if (t1) {
+                    pauseToggleGroup.selectToggle(pauseButton)
+                } else {
+                    pauseToggleGroup.selectToggle(startButton)
+                }
             }
         }
-//        工作状态监听
+        //        工作状态监听
         WorkTimeListener.addWorkStatusListener { _, _, t1: Boolean ->
-            if (t1) {
-                accordion.expandedPane = titledPaneLog
-            } else {
-                accordion.expandedPane = titledPaneControl
+            runUI {
+                if (t1) {
+                    accordion.expandedPane = titledPaneLog
+                } else {
+                    accordion.expandedPane = titledPaneControl
+                }
             }
         }
 

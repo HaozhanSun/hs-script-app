@@ -22,6 +22,7 @@ import club.xiaojiawei.hsscript.utils.CardUtil.exchangeAreaOfCard
 import club.xiaojiawei.hsscript.utils.CardUtil.setCardAction
 import club.xiaojiawei.hsscript.utils.CardUtil.updateCardByExtraEntity
 import club.xiaojiawei.hsscriptbase.config.log
+import club.xiaojiawei.hsscriptbase.util.RandomUtil
 import club.xiaojiawei.hsscriptbase.util.isTrue
 import club.xiaojiawei.hsscriptcardsdk.bean.Card
 import club.xiaojiawei.hsscriptcardsdk.bean.Entity
@@ -33,6 +34,8 @@ import club.xiaojiawei.hsscriptstrategysdk.TimelineEvent
 import org.jetbrains.kotlin.backend.common.pop
 import org.jetbrains.kotlin.backend.common.push
 import java.io.*
+import java.util.ArrayDeque
+import java.util.concurrent.ConcurrentHashMap
 import java.util.function.BiConsumer
 
 /**
@@ -42,11 +45,35 @@ import java.util.function.BiConsumer
  */
 object PowerLogUtil {
 
+    private fun delayAfterChoice() {
+        // The E2E harness already serializes real Robot input.  Holding the
+        // global mouse lock while sleeping here can make the next click wait
+        // at the last CLICK_ATTEMPT marker and look like a process exit.
+        if (System.getProperty("hs.script.e2e") == "true") {
+            log.info { "E2E_INPUT_LOCK_DELAY_SKIPPED" }
+            return
+        }
+        DRIVER_LOCK.lock()
+        try {
+            SystemUtil.delay(RandomUtil.getActionInterval(2000))
+        } finally {
+            DRIVER_LOCK.unlock()
+        }
+    }
+
     private val war = WAR
 
     private val blockStack: FixedSizeStack<Block> = FixedSizeStack(20)
 
     private val fullCardStack: FixedSizeStack<Card> = FixedSizeStack(10)
+
+    /**
+     * Power.log may publish a TAG_CHANGE before the matching FULL_ENTITY/SHOW_ENTITY.
+     * Keep those changes briefly so parser ordering does not lose card state.
+     */
+    private val pendingTagChanges: MutableMap<String, ArrayDeque<TagChangeEntity>> = ConcurrentHashMap()
+
+    private const val MAX_PENDING_TAG_CHANGES = 512
 
     /**
      * 更新entity
@@ -93,6 +120,8 @@ object PowerLogUtil {
                 ?: let {
                     log.debug { "生成的card【entityId:${card.entityId}】不应没有area" }
                 }
+
+            applyPendingTagChanges(card)
             val creator = card.creator
             if (creator.isNotEmpty()) {
                 war.cardMap[creator]?.child?.add(card) ?: let {
@@ -145,12 +174,7 @@ object PowerLogUtil {
                         } finally {
 //                            让其他线程的鼠标任务不会被抛弃，但是堵塞他们的执行
                             WarEx.war.isChooseCardTime = false
-                            try {
-                                DRIVER_LOCK.lock()
-                                SystemUtil.delay(2000)
-                            } finally {
-                                DRIVER_LOCK.unlock()
-                            }
+                            delayAfterChoice()
                         }
                     }
                     this.chooseThread = chooseThread
@@ -203,12 +227,7 @@ object PowerLogUtil {
                         } finally {
 //                            让其他线程的鼠标任务不会被抛弃，但是堵塞他们的执行
                             WarEx.war.isChooseCardTime = false
-                            try {
-                                DRIVER_LOCK.lock()
-                                SystemUtil.delay(2000)
-                            } finally {
-                                DRIVER_LOCK.unlock()
-                            }
+                            delayAfterChoice()
                         }
                     }
                     this.chooseThread = discoverCardThread
@@ -256,16 +275,11 @@ object PowerLogUtil {
 //        处理复杂，例：TAG_CHANGE Entity=[entityName=UNKNOWN ENTITY [cardType=INVALID] id=89 zone=HAND zonePos=4 cardId= player=2] tag=ZONE_POSITION value=0
             if (tagChangeEntity.entity.isBlank()) {
                 val card = war.cardMap[tagChangeEntity.entityId] ?: let {
-                    log.info { "不应找不到card,【entityId:${tagChangeEntity.entityId}】" }
+                    deferTagChange(tagChangeEntity)
                     return tagChangeEntity
                 }
 
-                //            只列出可能被修改的属性
-                tagChangeEntity.tag?.tagChangeHandler?.handle(card, tagChangeEntity, war, card.area.player, card.area)
-
-                if (tagChangeEntity.entityName.isNotBlank() && Entity.isNotUnknownEntityName(tagChangeEntity.entityName)) {
-                    card.entityName = tagChangeEntity.entityName
-                }
+                applyTagChange(card, tagChangeEntity)
             } else {
 //            处理简单，例：TAG_CHANGE Entity=BouncyBear tag=NUM_TURNS_LEFT value=1
                 val player = WarEx.getPlayerByGameId(tagChangeEntity.entity)
@@ -277,6 +291,41 @@ object PowerLogUtil {
             }
         }
         return tagChangeEntity
+    }
+
+    /** Called when a new Power.log stream is attached. */
+    fun resetPendingTagChanges() {
+        pendingTagChanges.clear()
+    }
+
+    private fun deferTagChange(tagChangeEntity: TagChangeEntity) {
+        val queue = pendingTagChanges.computeIfAbsent(tagChangeEntity.entityId) { ArrayDeque() }
+        synchronized(queue) {
+            if (queue.size >= MAX_PENDING_TAG_CHANGES) {
+                queue.removeFirst()
+            }
+            queue.addLast(tagChangeEntity)
+        }
+        log.debug { "TAG_CHANGE先于card实体到达，暂存【entityId:${tagChangeEntity.entityId}，tag:${tagChangeEntity.tag}】" }
+    }
+
+    private fun applyPendingTagChanges(card: Card) {
+        val queue = pendingTagChanges.remove(card.entityId) ?: return
+        synchronized(queue) {
+            while (queue.isNotEmpty()) {
+                applyTagChange(card, queue.removeFirst())
+            }
+        }
+        log.debug { "已补应用暂存TAG_CHANGE【entityId:${card.entityId}】" }
+    }
+
+    private fun applyTagChange(card: Card, tagChangeEntity: TagChangeEntity) {
+        // 只列出可能被修改的属性
+        tagChangeEntity.tag?.tagChangeHandler?.handle(card, tagChangeEntity, war, card.area.player, card.area)
+
+        if (tagChangeEntity.entityName.isNotBlank() && Entity.isNotUnknownEntityName(tagChangeEntity.entityName)) {
+            card.entityName = tagChangeEntity.entityName
+        }
     }
 
     fun dealBlock(line: String): Block {
@@ -367,7 +416,7 @@ object PowerLogUtil {
         while (true) {
             val line = logFile.readLine()
             if (line == null) {
-                SystemUtil.delay(1000)
+                SystemUtil.delay(RandomUtil.getInteractionDelay(1000))
             } else {
                 l = line
                 if ((l.indexOf(TAG).also { tagIndex = it }) >= 0 && tagIndex < 70) {
@@ -492,7 +541,16 @@ object PowerLogUtil {
             SystemUtil.notice(text)
             restart()
         } else {
-            flag = l.contains("PowerTaskList")
+            // Recent Hearthstone clients emit the top-level turn STEP changes
+            // from GameState.DebugPrintPower instead of PowerTaskList. Keep
+            // consuming PowerTaskList for entity/block parsing, but also pass
+            // through GameState's GameEntity STEP lines so the phase machine
+            // can leave mulligan and observe MAIN_* / MAIN_END transitions.
+            flag = l.contains("PowerTaskList") ||
+                (l.contains("GameState.DebugPrintPower") &&
+                    l.contains("TAG_CHANGE") &&
+                    (l.contains("Entity=GameEntity tag=STEP") ||
+                        l.contains("tag=MULLIGAN_STATE")))
         }
         Core.lastActiveTime = System.currentTimeMillis()
         return flag

@@ -9,7 +9,9 @@ import club.xiaojiawei.hsscript.dll.width
 import club.xiaojiawei.hsscript.enums.ConfigEnum
 import club.xiaojiawei.hsscript.enums.ProgramPermissionEnum
 import club.xiaojiawei.hsscript.listener.WorkTimeListener
+import club.xiaojiawei.hsscript.listener.log.PowerLogListener
 import club.xiaojiawei.hsscript.status.Mode
+import club.xiaojiawei.hsscript.status.RuntimeSafety
 import club.xiaojiawei.hsscript.status.PauseStatus
 import club.xiaojiawei.hsscript.status.ScriptStatus
 import club.xiaojiawei.hsscript.utils.GameUtil.CHOOSE_ONE_RECTS
@@ -18,9 +20,11 @@ import club.xiaojiawei.hsscriptbase.bean.LRunnable
 import club.xiaojiawei.hsscriptbase.config.EXTRA_THREAD_POOL
 import club.xiaojiawei.hsscriptbase.config.log
 import club.xiaojiawei.hsscriptbase.enums.ModeEnum
+import club.xiaojiawei.hsscriptbase.util.RandomUtil
 import club.xiaojiawei.hsscriptbase.util.isFalse
 import club.xiaojiawei.hsscriptbase.util.randomSelectOrNull
 import club.xiaojiawei.hsscriptcardsdk.status.WAR
+import com.sun.jna.Pointer
 import com.sun.jna.WString
 import com.sun.jna.platform.win32.Kernel32
 import com.sun.jna.platform.win32.User32
@@ -35,6 +39,7 @@ import java.nio.file.Path
 import java.util.*
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
 import kotlin.math.min
 
@@ -46,6 +51,13 @@ import kotlin.math.min
  */
 object GameUtil {
 
+    /**
+     * Safe-native mode deliberately avoids the injected/native window helper.
+     * A non-null sentinel lets the existing lifecycle/input plumbing continue
+     * while Robot sends screen coordinates; no native call is made with it.
+     */
+    private val SAFE_INPUT_WINDOW = WinDef.HWND(Pointer.createConstant(1))
+
     private val GAME_CLASS_NAME_W by lazy { WString("UnityWndClass") }
 
     val CENTER_RECT: GameRect by lazy { GameRect(-0.1, 0.1, 0.1, -0.1) }
@@ -55,6 +67,14 @@ object GameUtil {
     val CONFIRM_RECT: GameRect by lazy { GameRect(-0.0546, 0.0601, 0.2709, 0.3222) }
 
     val END_TURN_RECT: GameRect by lazy { GameRect(0.3700, 0.4525, -0.0572, -0.0181) }
+
+    /**
+     * The post-game result screen has its own "click to continue" control.
+     * It is not the in-game end-turn button, so using END_TURN_RECT here can
+     * leave the visible client on the result screen while the log listener
+     * starts parsing the next Power.log state.
+     */
+    private val GAME_END_CONTINUE_RECT: GameRect by lazy { GameRect(-0.0900, 0.0900, 0.4100, 0.4800) }
 
     val RECONNECT_RECT: GameRect by lazy { GameRect(-0.1845, -0.0396, 0.2282, 0.2904) }
 
@@ -467,7 +487,18 @@ object GameUtil {
                 log.error { PLATFORM_CN_NAME + "路径为空" }
                 return
             }
-            if (ConfigUtil.getBoolean(ConfigEnum.PREVENT_ADMIN_LAUNCH_GAME)) {
+            val forceNormalUser = RuntimeSafety.safeNative
+            if (ConfigUtil.getBoolean(ConfigEnum.PREVENT_ADMIN_LAUNCH_GAME) || forceNormalUser) {
+                if (forceNormalUser) {
+                    log.info { "安全启动：以普通用户启动${GAME_CN_NAME}，避免UIPI吞掉 Java 输入" }
+                    // The native launchAsNormalUser helper is intentionally
+                    // excluded from E2E.  It can terminate the parent JVM
+                    // without producing a Java exception.  The test runner
+                    // already owns a normal-user desktop session, so direct
+                    // ProcessBuilder execution has the desired token.
+                    Runtime.getRuntime().exec("\"$platformPath\" --exec=\"launch WTCG\"")
+                    return
+                }
                 CSystemDll.launchAsNormalUser(
                     platformPath, listOf(
                         """--exec="launch WTCG""""
@@ -528,6 +559,10 @@ object GameUtil {
      * 游戏里投降
      */
     fun surrender() {
+        if (System.getProperty("hs.script.e2e") == "true" && PowerLogListener.replayingExistingLog) {
+            log.info { "E2E恢复回放：跳过历史投降请求" }
+            return
+        }
 //        SystemUtil.frontWindow(ScriptStaticData.getGameHWND());
 //        按ESC键弹出投降界面
 //        ScriptStaticData.ROBOT.keyPress(27);
@@ -535,8 +570,9 @@ object GameUtil {
         if (gameEndTasks.isNotEmpty()) return
         log.info { "触发投降" }
         val warCount = WarEx.warCount
-        delay(1000)
+        delay(RandomUtil.getActionInterval(1000))
         val isGamePlay = Mode.currMode === ModeEnum.GAMEPLAY
+        val surrenderRetryInterval = RandomUtil.getActionInterval(500).toLong()
         gameEndTasks.add(
             EXTRA_THREAD_POOL.scheduleWithFixedDelay(
                 {
@@ -555,7 +591,7 @@ object GameUtil {
                     }
                 },
                 0,
-                500,
+                surrenderRetryInterval,
                 TimeUnit.MILLISECONDS,
             ),
         )
@@ -594,6 +630,7 @@ object GameUtil {
         cancelGameEndTask()
         log.info { "点掉${GAME_CN_NAME}结束结算页面" }
         if (Mode.currMode === ModeEnum.GAMEPLAY) {
+            val gameEndClickInterval = RandomUtil.getActionInterval(1000).toLong()
             gameEndTasks.add(
                 EXTRA_THREAD_POOL.scheduleWithFixedDelay(
                     LRunnable {
@@ -602,11 +639,16 @@ object GameUtil {
                         } else if (Mode.currMode !== ModeEnum.GAMEPLAY) {
                             cancelGameEndTask()
                         } else {
-                            END_TURN_RECT.lClick()
+                            if (System.getProperty("hs.script.e2e") == "true") {
+                                log.info { "E2E结算页：点击继续，清理上一局结算状态" }
+                                GAME_END_CONTINUE_RECT.lClick(false)
+                            } else {
+                                END_TURN_RECT.lClick()
+                            }
                         }
                     },
-                    1000,
-                    1000,
+                    gameEndClickInterval,
+                    gameEndClickInterval,
                     TimeUnit.MILLISECONDS,
                 ),
             )
@@ -618,6 +660,50 @@ object GameUtil {
         }
     }
 
+    /**
+     * Clear a result page that was already visible when the script started.
+     *
+     * The normal result handler is entered from the live Power.log result
+     * event.  A restart can instead begin with Hearthstone still showing the
+     * previous result page, so no new result event is emitted and the normal
+     * handler never gets a chance to click it.  Keep this recovery task
+     * bounded and cancel it as soon as a new game is detected; it must never
+     * become a permanent clicker that can touch a later live game.
+     */
+    fun dismissStaleGameEndScreen() {
+        if (Mode.currMode !== ModeEnum.GAMEPLAY || WarEx.inWar) return
+
+        val attempt = AtomicInteger(0)
+        val interval = RandomUtil.getActionInterval(800).toLong()
+        lateinit var future: ScheduledFuture<*>
+        future = EXTRA_THREAD_POOL.scheduleWithFixedDelay(
+            {
+                val number = attempt.incrementAndGet()
+                if (
+                    PauseStatus.isPause ||
+                    WarEx.inWar ||
+                    Mode.currMode !== ModeEnum.GAMEPLAY ||
+                    number > 5
+                ) {
+                    future.cancel(false)
+                    gameEndTasks.remove(future)
+                    return@scheduleWithFixedDelay
+                }
+
+                runCatching {
+                    log.info { "E2E恢复：尝试关闭旧结算页面 #$number" }
+                    GAME_END_CONTINUE_RECT.lClick(false)
+                }.onFailure { error ->
+                    log.warn(error) { "E2E恢复：关闭旧结算页面尝试失败 #$number" }
+                }
+            },
+            interval,
+            interval,
+            TimeUnit.MILLISECONDS,
+        )
+        gameEndTasks.add(future)
+    }
+
     fun hidePlatformWindow() {
         val platformHWND = findPlatformHWND()
         if (platformHWND != null && !User32.INSTANCE.ShowWindow(platformHWND, WinUser.SW_MINIMIZE)) {
@@ -625,29 +711,94 @@ object GameUtil {
         }
     }
 
-    fun isAliveOfGame(): Boolean = CSystemDll.INSTANCE.isProcessRunning(GAME_PROGRAM_NAME)
+    /**
+     * The E2E runner must not use the project's legacy native process helpers.
+     * Those helpers are useful in the normal desktop build, but a failed native
+     * call can terminate the JVM without a Kotlin exception.  ProcessHandle is
+     * part of the JDK and gives the test runner a safe, observable fallback.
+     */
+    private fun isE2ERun(): Boolean = RuntimeSafety.safeNative
 
-    fun isAliveOfPlatform(): Boolean = CSystemDll.INSTANCE.isProcessRunning(PLATFORM_PROGRAM_NAME)
+    private fun processName(processPath: String): String = File(processPath).name
+
+    private fun isProcessRunningSafely(processPath: String): Boolean {
+        val expected = processName(processPath)
+        val processHandleFound = ProcessHandle.allProcesses().use { processes ->
+            processes.iterator().asSequence().any { handle ->
+                handle.info().command().map { command ->
+                    File(command).name.equals(expected, ignoreCase = true)
+                }.orElse(false)
+            }
+        }
+        if (processHandleFound) return true
+
+        // ProcessHandle may hide another-elevation/session processes.
+        // tasklist is a read-only Windows fallback that keeps the supervisor
+        // from relaunching an already-visible game.
+        return runCatching {
+            val process = ProcessBuilder("tasklist", "/FI", "IMAGENAME eq $expected", "/NH")
+                .redirectErrorStream(true)
+                .start()
+            val output = process.inputStream.bufferedReader().use { it.readText() }
+            process.waitFor(3, TimeUnit.SECONDS)
+            output.lineSequence().any { it.contains(expected, ignoreCase = true) }
+        }.getOrDefault(false)
+    }
+
+    private fun terminateProcessSafely(processPath: String): Boolean {
+        val expected = processName(processPath)
+        var found = false
+        ProcessHandle.allProcesses().use { processes ->
+            processes.forEach { handle ->
+                val command = handle.info().command().orElse("")
+                if (File(command).name.equals(expected, ignoreCase = true)) {
+                    found = true
+                    log.info { "E2E_SAFE_TERMINATE target=$expected pid=${handle.pid()}" }
+                    handle.destroy()
+                }
+            }
+        }
+        return found
+    }
+
+    fun isAliveOfGame(): Boolean = if (isE2ERun()) {
+        isProcessRunningSafely(GAME_PROGRAM_NAME)
+    } else {
+        CSystemDll.INSTANCE.isProcessRunning(GAME_PROGRAM_NAME)
+    }
+
+    fun isAliveOfPlatform(): Boolean = if (isE2ERun()) {
+        isProcessRunningSafely(PLATFORM_PROGRAM_NAME)
+    } else {
+        CSystemDll.INSTANCE.isProcessRunning(PLATFORM_PROGRAM_NAME)
+    }
 
 
     fun getGameProgramPermission(): ProgramPermissionEnum {
         if (!isAliveOfGame()) return ProgramPermissionEnum.NOT_RUNNING
+        if (isE2ERun()) return ProgramPermissionEnum.NORMAL
         return if (CSystemDll.isProcessElevated(GAME_PROGRAM_NAME)) ProgramPermissionEnum.ADMINISTRATION else ProgramPermissionEnum.NORMAL
     }
 
     fun getPlatformProgramPermission(): ProgramPermissionEnum {
         if (!isAliveOfPlatform()) return ProgramPermissionEnum.NOT_RUNNING
+        if (isE2ERun()) return ProgramPermissionEnum.NORMAL
         return if (CSystemDll.isProcessElevated(PLATFORM_PROGRAM_NAME)) ProgramPermissionEnum.ADMINISTRATION else ProgramPermissionEnum.NORMAL
     }
 
     fun findGameHWND(): WinDef.HWND? {
         val hwnd =
             (SystemUtil.findHWND("UnityWndClass", GAME_CN_NAME) ?: SystemUtil.findHWND("UnityWndClass", GAME_US_NAME)
-            ?: CSystemDll.INSTANCE.findWindowsByProcessName(GAME_PROGRAM_NAME)) ?: SystemUtil.findHWND(
+            ?: if (isE2ERun()) null else CSystemDll.INSTANCE.findWindowsByProcessName(GAME_PROGRAM_NAME)) ?: SystemUtil.findHWND(
                 null,
                 GAME_CN_NAME
             ) ?: SystemUtil.findHWND(null, GAME_US_NAME)
-        return hwnd
+        if (hwnd != null) return hwnd
+        if (isE2ERun() && isAliveOfGame()) {
+            log.info { "SAFE_NATIVE_INPUT_WINDOW fallback=screen-coordinates game=$GAME_PROGRAM_NAME" }
+            return SAFE_INPUT_WINDOW
+        }
+        return null
     }
 
     fun findPlatformHWND(): WinDef.HWND? = SystemUtil.findHWND("Chrome_WidgetWin_0", PLATFORM_CN_NAME) ?: let {
@@ -663,7 +814,31 @@ object GameUtil {
      * 更新游戏窗口信息
      */
     fun updateGameRect(gameHWND: WinDef.HWND? = ScriptStatus.gameHWND) {
+        if (isE2ERun()) {
+            val screenSize = java.awt.Toolkit.getDefaultToolkit().screenSize
+            ScriptStatus.GAME_RECT.apply {
+                left = 0
+                top = 0
+                right = screenSize.width
+                bottom = screenSize.height
+            }
+            val rect = ScriptStatus.GAME_RECT
+            log.info {
+                "E2E_WINDOW_RECT native-check-skipped hwnd=$gameHWND " +
+                    "client=(${rect.left},${rect.top})-(${rect.right},${rect.bottom}) " +
+                    "size=${rect.width()}x${rect.height()}"
+            }
+            return
+        }
         SystemUtil.updateRECT(gameHWND, ScriptStatus.GAME_RECT)
+        if (System.getProperty("hs.script.e2e") == "true") {
+            val rect = ScriptStatus.GAME_RECT
+            log.info {
+                "E2E_WINDOW_RECT hwnd=$gameHWND valid=${gameHWND != null && User32.INSTANCE.IsWindow(gameHWND)} " +
+                    "client=(${rect.left},${rect.top})-(${rect.right},${rect.bottom}) " +
+                    "size=${rect.width()}x${rect.height()}"
+            }
+        }
         if (ConfigUtil.getBoolean(ConfigEnum.AUTO_REFRESH_GAME_TASK) && User32.INSTANCE.IsWindow(gameHWND)) {
             ScriptStatus.GAME_RECT.run {
                 val height = bottom - top
@@ -701,16 +876,24 @@ object GameUtil {
      */
     fun killGame(sync: Boolean = false) {
         val exec = {
-            if (isAliveOfGame()) {
+            if (isE2ERun()) {
+                val terminated = terminateProcessSafely(GAME_PROGRAM_NAME)
+                if (terminated) {
+                    delay(RandomUtil.getInteractionDelay(1000))
+                    log.info { "${GAME_CN_NAME}已关闭（E2E安全进程路径）" }
+                } else {
+                    log.info { "${GAME_CN_NAME}不在运行（E2E安全进程路径）" }
+                }
+            } else if (isAliveOfGame()) {
                 kotlin.runCatching {
                     for (i in 0 until 2) {
                         CSystemDll.INSTANCE.quitWindow(ScriptStatus.gameHWND)
-                        delay(2000)
+                        delay(RandomUtil.getInteractionDelay(2000))
                         if (!isAliveOfGame()) return@runCatching
                     }
                     for (i in 0 until 2) {
                         CSystemDll.INSTANCE.killProcessByName(GAME_PROGRAM_NAME)
-                        delay(2000)
+                        delay(RandomUtil.getInteractionDelay(2000))
                         if (!isAliveOfGame()) return@runCatching
                     }
                 }.onSuccess {
@@ -734,6 +917,14 @@ object GameUtil {
     }
 
     fun killPlatform() {
+        if (isE2ERun()) {
+            val terminated = terminateProcessSafely(PLATFORM_PROGRAM_NAME)
+            log.info {
+                if (terminated) "${PLATFORM_CN_NAME}已关闭（E2E安全进程路径）"
+                else "${PLATFORM_CN_NAME}不在运行（E2E安全进程路径）"
+            }
+            return
+        }
         val platformHWND: WinDef.HWND? = findPlatformHWND()
         val loginPlatformHWND: WinDef.HWND? = findLoginPlatformHWND()
         if (platformHWND != null || loginPlatformHWND != null) {
@@ -746,6 +937,14 @@ object GameUtil {
     }
 
     fun killLoginPlatform() {
+        if (isE2ERun()) {
+            val terminated = terminateProcessSafely(PLATFORM_PROGRAM_NAME)
+            log.info {
+                if (terminated) "${PLATFORM_LOGIN_CN_NAME}已关闭（E2E安全进程路径）"
+                else "${PLATFORM_LOGIN_CN_NAME}不在运行（E2E安全进程路径）"
+            }
+            return
+        }
         val loginPlatformHWND: WinDef.HWND? = findLoginPlatformHWND()
         if (loginPlatformHWND == null) {
             log.info { "${PLATFORM_LOGIN_CN_NAME}不在运行" }

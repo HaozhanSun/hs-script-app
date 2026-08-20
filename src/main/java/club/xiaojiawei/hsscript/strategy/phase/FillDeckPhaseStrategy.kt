@@ -8,7 +8,10 @@ import club.xiaojiawei.hsscript.enums.ConfigEnum
 import club.xiaojiawei.hsscript.enums.TagEnum
 import club.xiaojiawei.hsscript.enums.WindowEnum
 import club.xiaojiawei.hsscript.status.DeckStrategyManager
+import club.xiaojiawei.hsscript.status.E2ETrace
+import club.xiaojiawei.hsscript.listener.log.PowerLogListener
 import club.xiaojiawei.hsscript.strategy.AbstractPhaseStrategy
+import club.xiaojiawei.hsscript.strategy.phase.ReplaceCardPhaseStrategy.resetForNewGame
 import club.xiaojiawei.hsscript.strategy.DeckStrategyActuator
 import club.xiaojiawei.hsscript.utils.ConfigUtil
 import club.xiaojiawei.hsscript.utils.WindowUtil
@@ -23,6 +26,8 @@ object FillDeckPhaseStrategy : AbstractPhaseStrategy() {
 
     override fun dealTagChangeThenIsOver(line: String, tagChangeEntity: TagChangeEntity): Boolean {
         if (tagChangeEntity.tag == TagEnum.TURN && tagChangeEntity.value == "1") {
+            resetForNewGame()
+            E2ETrace.resetForNewGame()
             war.currentPhase = WarPhaseEnum.DRAWN_INIT_CARD
             return true
         }
@@ -36,6 +41,19 @@ object FillDeckPhaseStrategy : AbstractPhaseStrategy() {
                     WindowUtil.showStage(WindowEnum.GAME_DATA_ANALYSIS)
                 }
             }
+            if (PowerLogListener.replayingExistingLog) {
+                // A watchdog restart replays every historical CREATE_GAME
+                // record.  Do not advance the user's play-one/surrender-one
+                // counter while rebuilding old games; otherwise the current
+                // live game can accidentally start with the surrender
+                // strategy and click the menu on the matchmaking screen.
+                club.xiaojiawei.hsscriptbase.config.log.info {
+                    "E2E恢复回放：跳过历史对局的策略轮换"
+                }
+            } else {
+                DeckStrategyManager.beginGame()
+            }
+            GameOverPhaseStrategy.resetForNewGame()
             WarEx.startWar(DeckStrategyManager.currentDeckStrategy?.runModes?.get(0))
             (LThread({
                 DeckStrategyActuator.reset()

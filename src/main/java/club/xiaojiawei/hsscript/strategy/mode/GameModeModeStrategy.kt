@@ -42,7 +42,7 @@ object GameModeModeStrategy : AbstractModeStrategy<Any?>() {
             } else {
                 cancelAllWantEnterTasks()
             }
-        }, DELAY_TIME, INTERVAL_TIME, TimeUnit.MILLISECONDS))
+        }, randomizedModeEntryDelay(), randomizedModeEntryInterval(), TimeUnit.MILLISECONDS))
     }
 
     override fun afterEnter(t: Any?) {
@@ -63,7 +63,7 @@ object GameModeModeStrategy : AbstractModeStrategy<Any?>() {
                 } else {
                     cancelAllEnteredTasks()
                 }
-            }, 0, 1000, TimeUnit.MILLISECONDS))
+            }, randomizedTaskDelay(500), randomizedTaskInterval(1000), TimeUnit.MILLISECONDS))
         }
     }
 

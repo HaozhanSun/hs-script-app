@@ -15,8 +15,10 @@ import club.xiaojiawei.hsscript.listener.StatisticsListener
 import club.xiaojiawei.hsscript.listener.VersionListener
 import club.xiaojiawei.hsscript.listener.WorkTimeListener
 import club.xiaojiawei.hsscript.status.PauseStatus
+import club.xiaojiawei.hsscript.status.RuntimeSafety
 import club.xiaojiawei.hsscript.status.ScriptStatus
 import club.xiaojiawei.hsscript.status.TaskManager
+import club.xiaojiawei.hsscript.status.LifecycleTrace
 import club.xiaojiawei.hsscript.utils.*
 import club.xiaojiawei.hsscript.utils.SystemUtil.addTray
 import club.xiaojiawei.hsscript.utils.SystemUtil.shutdownSoft
@@ -173,9 +175,13 @@ class MainApplication : Application() {
     }
 
     private fun preInit() {
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            log.error(throwable) { "未捕获线程异常：${thread.name}" }
+        }
         CardAction.commonActionFactory = Supplier { DEFAULT.createNewInstance() }
         Platform.setImplicitExit(false)
         launchService()
+        LifecycleTrace.start()
         CardGroupUtil.applyEnabledCardGroups()
         ShutdownHookConfig.init
     }
@@ -198,13 +204,29 @@ class MainApplication : Application() {
         stageShowingListener =
             ChangeListener { _, aBoolean: Boolean?, t1: Boolean? ->
                 if (t1 != null && t1) {
+                    LifecycleTrace.markMainWindow(true, "showing-property")
                     stage.showingProperty().removeListener(stageShowingListener)
                     stageShowingListener = null
                     afterShowing()
                 }
             }
         stage.showingProperty().addListener(stageShowingListener)
+        stage.setOnCloseRequest { event ->
+            event.consume()
+            LifecycleTrace.markMainWindow(false, "close-request-consumed-hide")
+            log.warn { "主窗口收到关闭请求：仅隐藏窗口，脚本和托盘继续运行；使用托盘退出或 Alt+P 才会结束进程" }
+            stage.hide()
+        }
         stage.show()
+        val explicitAutoStart = System.getProperty("hs.script.autostart") == "true"
+        val configuredAutoStart = ConfigUtil.getBoolean(ConfigEnum.START_ON_OPEN)
+        if (explicitAutoStart || configuredAutoStart) {
+            go {
+                Thread.sleep(1000)
+                LifecycleTrace.mark("auto-start-requested source=${if (explicitAutoStart) "system-property" else "config"}")
+                PauseStatus.isPause = false
+            }
+        }
     }
 
     @Deprecated("")
@@ -378,8 +400,12 @@ class MainApplication : Application() {
                     )
                 }
             }
-            CSystemDll.INSTANCE.addSystemTray(this).isFalse {
-                log.warn { "系统托盘创建失败" }
+            if (!RuntimeSafety.safeNative) {
+                CSystemDll.INSTANCE.addSystemTray(this).isFalse {
+                    log.warn { "系统托盘创建失败" }
+                }
+            } else {
+                log.info { "E2E运行：跳过原生系统托盘" }
             }
         }
     }
@@ -387,7 +413,15 @@ class MainApplication : Application() {
     private fun launchService() {
         TaskManager.launch
         Core.launch
-        go { GlobalHotkeyListener.launch }
+        if (RuntimeSafety.safeNative) {
+            // JIntellitype loads a native keyboard hook even when register()
+            // later declines to register keys in E2E mode.  Keep that native
+            // DLL out of the stability run so an external/native ExitProcess
+            // cannot masquerade as a clean Java exit.
+            log.info { "E2E运行：跳过JIntellitype全局热键初始化" }
+        } else {
+            go { GlobalHotkeyListener.launch }
+        }
         VersionListener.launch
         WorkTimeListener.launch
         StatisticsListener.launch
@@ -408,7 +442,10 @@ class MainApplication : Application() {
                 }
             }
         }
-        if ("false" == pause) {
+        val namedPause = this.parameters.named["pause"]
+        val systemAutoStart = System.getProperty("hs.script.autostart") == "true"
+        val startOnOpen = ConfigUtil.getBoolean(ConfigEnum.START_ON_OPEN)
+        if ("false" == pause || "false" == namedPause || systemAutoStart || startOnOpen) {
             log.info { "接收到开始参数，开始脚本" }
             Thread.sleep(1000)
             PauseStatus.isPause = false
@@ -432,7 +469,9 @@ class MainApplication : Application() {
     }
 
     private fun checkSystem() {
-        CSystemDll.INSTANCE.isRunAsAdministrator().isFalse {
+        if (RuntimeSafety.safeNative) {
+            log.info { "E2E运行：跳过原生权限检查" }
+        } else CSystemDll.INSTANCE.isRunAsAdministrator().isFalse {
             val text = "当前进程不是以管理员启动，功能可能受限"
             log.warn { text }
             SystemUtil.notice(text)
@@ -456,29 +495,43 @@ class MainApplication : Application() {
 
     private fun afterShowing() {
         submitExtra {
-            initTrayMenu
-            checkSystem()
+            // Start decisions must not depend on native tray initialization or
+            // AOT checks completing first. This also makes explicit E2E starts
+            // deterministic while the normal UI remains paused by default.
             checkArg()
+            if (RuntimeSafety.safeNative) {
+                // Do not even construct the native tray callback structures in
+                // the stability harness. Normal desktop runs still initialize
+                // the tray exactly as before.
+                log.info { "E2E运行：跳过系统托盘结构初始化" }
+            } else {
+                initTrayMenu
+            }
+            checkSystem()
             val softProtectedMode = ConfigExUtil.getSoftProtectedMode()
             log.info { "软件保护模式: ${softProtectedMode.comment}" }
-            when (softProtectedMode) {
-                SoftProtectedModeEnum.NORMAL -> {
-                    CSystemDll.INSTANCE.protectDirectory(PROTECT_PATH, false)
-                }
+            if (RuntimeSafety.safeNative) {
+                log.info { "E2E运行：跳过原生目录保护调用" }
+            } else {
+                when (softProtectedMode) {
+                    SoftProtectedModeEnum.NORMAL -> {
+                        CSystemDll.INSTANCE.protectDirectory(PROTECT_PATH, false)
+                    }
 
-                SoftProtectedModeEnum.STRONG -> {
-                    CSystemDll.INSTANCE.protectDirectory(PROTECT_PATH, true)
-                }
+                    SoftProtectedModeEnum.STRONG -> {
+                        CSystemDll.INSTANCE.protectDirectory(PROTECT_PATH, true)
+                    }
 
-                SoftProtectedModeEnum.NONE -> {
-                    CSystemDll.INSTANCE.unprotectDirectory(PROTECT_PATH)
+                    SoftProtectedModeEnum.NONE -> {
+                        CSystemDll.INSTANCE.unprotectDirectory(PROTECT_PATH)
+                    }
                 }
             }
             go {
                 Thread.sleep(1000)
                 WindowUtil.hideLaunchPage()
             }
-            if (aoting) {
+            if (aoting && !RuntimeSafety.safeNative) {
                 runUI {
                     WindowUtil.showStage(WindowEnum.SETTINGS, WindowUtil.getStage(WindowEnum.MAIN))
                 }
@@ -486,6 +539,8 @@ class MainApplication : Application() {
                     Thread.sleep(5000)
                     exitProcess(0)
                 }
+            } else if (aoting) {
+                log.warn { "E2E运行：忽略AOT模式的定时退出，避免测试进程在对局中自行关闭" }
             }
         }
     }

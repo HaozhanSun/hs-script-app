@@ -55,6 +55,9 @@ object ScriptStatus {
 
     private val gameHWNDInner = ReadOnlyObjectWrapper<HWND?>(null)
 
+    private val e2eRun: Boolean
+        get() = RuntimeSafety.safeNative
+
     /**
      * 游戏窗口句柄
      */
@@ -62,6 +65,14 @@ object ScriptStatus {
         set(value) = gameHWNDInner.set(value)
         get() {
             var hWND = gameHWNDInner.get()
+            // E2E uses a real desktop window but deliberately avoids the
+            // legacy native hooks.  Repeated User32.IsWindow calls from this
+            // getter occur on many strategy/input threads and can terminate
+            // the JVM without a Java exception when Unity replaces a surface.
+            // The handle is captured by the normal game-window discovery
+            // path, so keep it stable during E2E and let the lifecycle monitor
+            // report a stale window instead of calling JNA on every access.
+            if (e2eRun) return hWND
             if (!User32.INSTANCE.IsWindow(hWND) && !PauseStatus.isPause) {
                 if (hWND != null) {
                     log.info { "${GAME_CN_NAME}窗口句柄已经失效，尝试更新句柄" }
@@ -87,6 +98,7 @@ object ScriptStatus {
         set(value) = platformHWNDInner.set(value)
         get() {
             var hWND = platformHWNDInner.get()
+            if (e2eRun) return hWND
             if (!User32.INSTANCE.IsWindow(hWND) && !PauseStatus.isPause) {
                 if (hWND != null) {
                     log.info { "${PLATFORM_CN_NAME}窗口句柄已经失效，尝试更新句柄" }

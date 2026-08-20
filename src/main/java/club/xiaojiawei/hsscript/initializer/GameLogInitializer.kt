@@ -8,6 +8,7 @@ import club.xiaojiawei.hsscript.utils.FileUtil
 import club.xiaojiawei.hsscript.utils.SystemUtil
 import club.xiaojiawei.hsscript.utils.go
 import club.xiaojiawei.hsscriptbase.util.isTrue
+import club.xiaojiawei.hsscriptbase.util.RandomUtil
 import org.ini4j.Ini
 import java.nio.file.Path
 
@@ -64,7 +65,7 @@ class GameLogInitializer : AbstractInitializer() {
             val text = "${GAME_CN_NAME}日志配置已更改，请重启${GAME_CN_NAME}，否则脚本将无法正常运行"
             log.info { text }
             go {
-                Thread.sleep(3000)
+                SystemUtil.delay(RandomUtil.getInteractionDelay(3000))
                 SystemUtil.messageInfoOk(text)
             }
         }

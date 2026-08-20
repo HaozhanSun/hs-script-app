@@ -5,11 +5,13 @@ import club.xiaojiawei.hsscript.consts.ARG_PAUSE
 import club.xiaojiawei.hsscript.consts.PROGRAM_NAME
 import club.xiaojiawei.hsscript.consts.ROOT_PATH
 import club.xiaojiawei.hsscript.utils.SystemUtil
+import club.xiaojiawei.hsscript.status.RuntimeSafety
 import club.xiaojiawei.hsscriptbase.config.log
 import com.sun.jna.*
 import com.sun.jna.platform.win32.WinDef
 import com.sun.jna.platform.win32.WinDef.HWND
 import java.io.File
+import java.lang.reflect.Proxy
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.CountDownLatch
@@ -415,8 +417,36 @@ interface CSystemDll : Library {
             }
         }
 
+        /**
+         * The E2E harness must never load the native driver bridge.  The bridge
+         * pulls interception.dll into the JVM and a native process termination
+         * then looks like a clean Java exit (exit code 0, no Java exception).
+         * Return a no-op proxy in E2E mode so an unguarded legacy call cannot
+         * reintroduce that native dependency. Production mode still loads the
+         * real library unchanged.
+         */
         val INSTANCE: CSystemDll by lazy {
-            Native.load("dll/csystem", CSystemDll::class.java)
+            if (RuntimeSafety.safeNative) {
+                System.err.println("SAFE_NATIVE_SKIP csystem")
+                Proxy.newProxyInstance(
+                    CSystemDll::class.java.classLoader,
+                    arrayOf(CSystemDll::class.java)
+                ) { _, method, _ ->
+                    when (method.returnType) {
+                        java.lang.Boolean.TYPE -> false
+                        java.lang.Byte.TYPE -> 0.toByte()
+                        java.lang.Short.TYPE -> 0.toShort()
+                        java.lang.Integer.TYPE -> 0
+                        java.lang.Long.TYPE -> 0L
+                        java.lang.Float.TYPE -> 0.0f
+                        java.lang.Double.TYPE -> 0.0
+                        java.lang.Character.TYPE -> '\u0000'
+                        else -> null
+                    }
+                } as CSystemDll
+            } else {
+                Native.load("dll/csystem", CSystemDll::class.java)
+            }
         }
     }
 }

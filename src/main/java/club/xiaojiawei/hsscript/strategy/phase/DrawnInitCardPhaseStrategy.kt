@@ -2,8 +2,10 @@ package club.xiaojiawei.hsscript.strategy.phase
 
 import club.xiaojiawei.hsscript.bean.log.ExtraEntity
 import club.xiaojiawei.hsscript.bean.log.TagChangeEntity
+import club.xiaojiawei.hsscript.enums.MulliganStateEnum
 import club.xiaojiawei.hsscript.enums.TagEnum
 import club.xiaojiawei.hsscript.strategy.AbstractPhaseStrategy
+import club.xiaojiawei.hsscript.strategy.phase.ReplaceCardPhaseStrategy.handleMulliganInput
 import club.xiaojiawei.hsscript.utils.CardUtil
 import club.xiaojiawei.hsscriptbase.config.log
 import club.xiaojiawei.hsscriptbase.enums.StepEnum
@@ -55,6 +57,14 @@ object DrawnInitCardPhaseStrategy : AbstractPhaseStrategy() {
     override fun dealTagChangeThenIsOver(line: String, tagChangeEntity: TagChangeEntity): Boolean {
         if (tagChangeEntity.tag == TagEnum.ZONE) {
             verifyPlayer(tagChangeEntity.playerId, true)
+        } else if (tagChangeEntity.tag == TagEnum.MULLIGAN_STATE
+            && tagChangeEntity.value == MulliganStateEnum.INPUT.name
+        ) {
+            // Some current clients emit INPUT before BEGIN_MULLIGAN. Do not
+            // lose that event while still in the initial-draw phase.
+            war.currentPhase = WarPhaseEnum.REPLACE_CARD
+            handleMulliganInput(tagChangeEntity)
+            return true
         } else if (tagChangeEntity.tag == TagEnum.NEXT_STEP && tagChangeEntity.value == StepEnum.BEGIN_MULLIGAN.name) {
             war.currentPhase = WarPhaseEnum.REPLACE_CARD
             return true

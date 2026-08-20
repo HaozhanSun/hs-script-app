@@ -8,7 +8,9 @@ import club.xiaojiawei.hsscript.enums.ConfigEnum
 import club.xiaojiawei.hsscript.enums.MouseControlModeEnum
 import club.xiaojiawei.hsscript.enums.WindowEnum
 import club.xiaojiawei.hsscript.utils.*
+import club.xiaojiawei.hsscript.status.RuntimeSafety
 import club.xiaojiawei.hsscriptbase.util.isFalse
+import club.xiaojiawei.hsscriptbase.util.RandomUtil
 import club.xiaojiawei.hsscriptbase.util.isTrue
 import java.io.BufferedReader
 import java.io.File
@@ -25,6 +27,13 @@ class DriverInitializer : AbstractInitializer() {
     private val driveFile = File(MOUSE_DRIVE_PATH)
 
     override fun exec() {
+        if (RuntimeSafety.safeNative) {
+            // The E2E harness uses java.awt.Robot and must not load the
+            // interception/csystem native driver. A driver load can terminate
+            // the JVM from native code without an exception or shutdown hook.
+            log.info { "安全运行：跳过鼠标驱动初始化" }
+            return
+        }
         val mouseControlMode = ConfigExUtil.getMouseControlMode()
         if (mouseControlMode === MouseControlModeEnum.DRIVE) {
             ConfigExUtil.storePreventAntiCheat(ConfigUtil.getBoolean(ConfigEnum.PREVENT_AC))
@@ -33,6 +42,10 @@ class DriverInitializer : AbstractInitializer() {
     }
 
     fun install(silent: Boolean = false) {
+        if (RuntimeSafety.safeNative) {
+            log.info { "安全运行：跳过鼠标驱动安装" }
+            return
+        }
         driveFile.exists().isFalse {
             if (CSystemDll.INSTANCE.isRunAsAdministrator()) {
                 SystemUtil.getExeFilePath(INSTALL_DRIVE_FILE)?.let {
@@ -47,7 +60,7 @@ class DriverInitializer : AbstractInitializer() {
                                 res.append(line)
                             }
                         }
-                        Thread.sleep(1000)
+                        SystemUtil.delay(RandomUtil.getInteractionDelay(1000))
                         if (res.toString().contains("Interception successfully installed")) {
                             val text = "驱动安装成功，需要重启系统"
                             log.info { text }
@@ -92,6 +105,10 @@ class DriverInitializer : AbstractInitializer() {
     }
 
     fun uninstall(silent: Boolean = false) {
+        if (RuntimeSafety.safeNative) {
+            log.info { "安全运行：跳过鼠标驱动卸载" }
+            return
+        }
         CSystemDll.safeReleaseDriver()
         driveFile.exists().isTrue {
             if (CSystemDll.INSTANCE.isRunAsAdministrator()) {
@@ -107,7 +124,7 @@ class DriverInitializer : AbstractInitializer() {
                                 res.append(line)
                             }
                         }
-                        Thread.sleep(1000)
+                        SystemUtil.delay(RandomUtil.getInteractionDelay(1000))
                         if (res.toString().contains("Interception uninstalled")) {
                             val text = "驱动卸载成功，需要重启系统"
                             log.info { text }

@@ -21,8 +21,8 @@ object TavernBrawlModeStrategy : AbstractModeStrategy<Any?>(){
     override fun afterEnter(t: Any?) {
         addEnteredTask(EXTRA_THREAD_POOL.scheduleWithFixedDelay(
             LRunnable { BACK_RECT.lClick() },
-            DELAY_TIME,
-            500,
+            randomizedTaskDelay(500),
+            randomizedTaskInterval(500),
             TimeUnit.MILLISECONDS
         ))
     }

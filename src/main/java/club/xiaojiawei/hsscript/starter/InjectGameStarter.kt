@@ -5,6 +5,7 @@ import club.xiaojiawei.hsscript.dll.CSystemDll
 import club.xiaojiawei.hsscript.enums.ConfigEnum
 import club.xiaojiawei.hsscript.enums.MouseControlModeEnum
 import club.xiaojiawei.hsscript.utils.*
+import club.xiaojiawei.hsscript.status.RuntimeSafety
 import club.xiaojiawei.hsscriptbase.config.log
 
 
@@ -27,11 +28,15 @@ class InjectGameStarter(
         val limitMouseRange = ConfigUtil.getBoolean(ConfigEnum.LIMIT_MOUSE_RANGE)
         val autoRefreshGameTask = ConfigUtil.getBoolean(ConfigEnum.AUTO_REFRESH_GAME_TASK)
         val displayMouseTrack = ConfigEnum.DISPLAY_MOUSE_TRACK.getBoolean()
+        val skipNativeInjection = RuntimeSafety.safeNative ||
+            System.getProperty("hs.script.e2e.skip-inject") == "true"
 //        val reductionGameWindowSize = ConfigEnum.GAME_WINDOW_REDUCTION_FACTOR.service?.getStatus(null) == true
 
         log.info { "鼠标控制模式：${mouseControlMode.name}" }
         log.info { "阻止游戏反作弊：$acHook" }
-        if (force ||
+        if (skipNativeInjection) {
+            log.warn { "安全运行：跳过游戏 DLL 注入，使用 Java 输入与日志路径" }
+        } else if (force ||
             mouseHook ||
             acHook ||
             limitMouseRange ||

@@ -70,6 +70,20 @@
                         </graphic>
                     </Label>
 
+                    <ConfigCheckBox text="打一投一" styleClass="check-box-ui, check-box-ui-success"
+                                    contentDisplay="RIGHT" config="ALTERNATE_PLAY_SURRENDER">
+                        <graphic>
+                            <TipNode text="使用当前策略正常进行一局后，下一局开局投降，循环执行"/>
+                        </graphic>
+                    </ConfigCheckBox>
+
+                    <ConfigCheckBox text="打开时自动开始" styleClass="check-box-ui, check-box-ui-success"
+                                    contentDisplay="RIGHT" config="START_ON_OPEN">
+                        <graphic>
+                            <TipNode text="关闭时只打开界面，不会自动开始脚本；E2E 启动参数仍可显式自动开始"/>
+                        </graphic>
+                    </ConfigCheckBox>
+
                     <GridPane>
                         <fx:define>
                             <Double fx:id="dataRowHeight" fx:value="25"/>

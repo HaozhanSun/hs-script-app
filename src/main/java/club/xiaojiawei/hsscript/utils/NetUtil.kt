@@ -19,6 +19,9 @@ import java.net.URLConnection
 object NetUtil {
 
     fun getSystemProxy(): Proxy? {
+        if (System.getProperty("hs.script.e2e") == "true") {
+            return null
+        }
         val proxyPointer = Memory(256)
         CSystemDll.INSTANCE.getWindowsProxy(proxyPointer, proxyPointer.size().toInt())
         val proxyUrl = proxyPointer.getString(0)

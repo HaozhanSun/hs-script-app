@@ -8,6 +8,7 @@ import club.xiaojiawei.hsscript.listener.WorkTimeListener
 import club.xiaojiawei.hsscript.status.ScriptStatus
 import club.xiaojiawei.hsscript.utils.ConfigUtil
 import club.xiaojiawei.hsscript.utils.GameUtil
+import club.xiaojiawei.hsscript.status.RuntimeSafety
 import club.xiaojiawei.hsscriptbase.util.isTrue
 import com.sun.jna.platform.win32.User32
 import javafx.beans.value.ChangeListener
@@ -17,6 +18,17 @@ import javafx.beans.value.ChangeListener
  * @date 2025/3/24 17:21
  */
 object UpdateGameWindowService : Service<Boolean>() {
+    private val e2eRun: Boolean
+        get() = RuntimeSafety.safeNative
+
+    private fun limitWindowResize(enabled: Boolean) {
+        if (e2eRun) {
+            log.info { "E2E_NATIVE_SKIP limitWindowResize enabled=$enabled" }
+            return
+        }
+        CSystemDll.INSTANCE.limitWindowResize(ScriptStatus.gameHWND, enabled)
+    }
+
     override val isRunning: Boolean
         get() {
             return thread?.isAlive == true
@@ -26,16 +38,22 @@ object UpdateGameWindowService : Service<Boolean>() {
 
     private val workingChangeListener: ChangeListener<Boolean> by lazy {
         ChangeListener { _, _, working ->
-            CSystemDll.INSTANCE.limitWindowResize(
-                ScriptStatus.gameHWND,
-                working && !ConfigUtil.getBoolean(ConfigEnum.UPDATE_GAME_WINDOW)
-            )
+            limitWindowResize(working && !ConfigUtil.getBoolean(ConfigEnum.UPDATE_GAME_WINDOW))
         }
     }
 
     override fun execStart(): Boolean {
         WorkTimeListener.addWorkStatusListener(workingChangeListener)
-        CSystemDll.INSTANCE.limitWindowResize(ScriptStatus.gameHWND, false)
+        limitWindowResize(false)
+        if (e2eRun) {
+            // The E2E runner uses real AWT input and the game window already
+            // has a valid rectangle from startup.  Do not keep a background
+            // JNA IsWindow/IsIconic poll alive during the run: when the game
+            // changes Unity surfaces, this native polling path can terminate
+            // the JVM without a Java exception or shutdown hook.
+            log.info { "E2E_NATIVE_SKIP UpdateGameWindow polling" }
+            return true
+        }
         thread =
             Thread({
                 while (thread?.isInterrupted == false) {
@@ -61,7 +79,7 @@ object UpdateGameWindowService : Service<Boolean>() {
 
     override fun execStop(): Boolean {
         WorkTimeListener.removeWorkStatusListener(workingChangeListener)
-        CSystemDll.INSTANCE.limitWindowResize(ScriptStatus.gameHWND, WorkTimeListener.working)
+        limitWindowResize(WorkTimeListener.working)
         thread?.let {
             it.isAlive.isTrue {
                 it.interrupt()

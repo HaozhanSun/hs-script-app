@@ -21,6 +21,13 @@ object UseProxyService : Service<Boolean>() {
 
     override fun getStatus(value: Boolean?): Boolean {
         val status = value ?: ConfigUtil.getBoolean(ConfigEnum.USE_PROXY)
+        if (System.getProperty("hs.script.e2e") == "true") {
+            // NetUtil.getSystemProxy() uses the native csystem helper.  The
+            // proxy value is not part of the gameplay path, so keep it out of
+            // the native stability test and leave normal runs unchanged.
+            log.info { "E2E_NATIVE_SKIP system proxy lookup enabled=$status" }
+            return status
+        }
         if (status) {
             log.info { "代理地址:${NetUtil.getSystemProxy()}" }
         } else {

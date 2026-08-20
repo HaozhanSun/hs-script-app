@@ -22,8 +22,8 @@ object LuckyDrawModeStrategy : AbstractModeStrategy<Any?>() {
     override fun afterEnter(t: Any?) {
         addEnteredTask(EXTRA_THREAD_POOL.scheduleWithFixedDelay(
             LRunnable { BACK_RECT.lClick() },
-            DELAY_TIME,
-            4000,
+            randomizedTaskDelay(1000),
+            randomizedTaskInterval(4000),
             TimeUnit.MILLISECONDS
         ))
     }

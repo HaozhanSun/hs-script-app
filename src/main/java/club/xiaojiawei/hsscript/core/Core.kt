@@ -71,7 +71,7 @@ object Core {
             if (isWorking) {
                 start(true)
             }
-            if (ConfigExUtil.getMouseControlMode() === MouseControlModeEnum.DRIVE) {
+            if (System.getProperty("hs.script.e2e") != "true" && ConfigExUtil.getMouseControlMode() === MouseControlModeEnum.DRIVE) {
                 isWorking
                     .isTrue {
                         CSystemDll.safeRefreshDriver()
@@ -89,8 +89,11 @@ object Core {
         if ((!force && WorkTimeListener.working) || lock.isLocked) return
 
         CORE_THREAD_POOL.execute {
+            var acquired = false
             try {
-                if ((!force && WorkTimeListener.working) || !lock.tryLock()) return@execute
+                if (!force && WorkTimeListener.working) return@execute
+                if (!lock.tryLock()) return@execute
+                acquired = true
 
                 if (ScriptStatus.isValidGameInstallPath && ScriptStatus.isValidPlatformProgramPath) {
                     WorkTimeListener.working = true
@@ -101,7 +104,9 @@ object Core {
                     PauseStatus.isPause = true
                 }
             } finally {
-                lock.unlock()
+                if (acquired) {
+                    lock.unlock()
+                }
             }
         }
     }

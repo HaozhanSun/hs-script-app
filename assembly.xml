@@ -80,6 +80,7 @@
             <directory>${project.basedir}/src/main/resources/bat</directory>
             <includes>
                 <include>*.bat</include>
+                <include>*.vbs</include>
             </includes>
             <outputDirectory/>
         </fileSet>

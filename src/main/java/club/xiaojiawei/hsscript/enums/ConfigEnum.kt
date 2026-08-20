@@ -362,6 +362,11 @@ enum class ConfigEnum(
     AUTO_START(group = BEHAVIOR_CONFIG_GROUP, defaultValueInitializer = { FALSE_STR }, service = AutoStartService),
 
     /**
+     * 打开主窗口后自动开始。默认关闭，避免启动应用时意外进入对局。
+     */
+    START_ON_OPEN(group = BEHAVIOR_CONFIG_GROUP, defaultValueInitializer = { FALSE_STR }),
+
+    /**
      * 自动刷新游戏每日任务
      */
     AUTO_REFRESH_GAME_TASK(
@@ -494,6 +499,11 @@ enum class ConfigEnum(
      * 随机表情
      */
     RANDOM_EMOTION(group = STRATEGY_CONFIG_GROUP, defaultValueInitializer = { FALSE_STR }),
+
+    /**
+     * 正常对局与秒投对局交替执行
+     */
+    ALTERNATE_PLAY_SURRENDER(group = STRATEGY_CONFIG_GROUP, defaultValueInitializer = { FALSE_STR }),
 
     /**
      * 超过指定回合投降

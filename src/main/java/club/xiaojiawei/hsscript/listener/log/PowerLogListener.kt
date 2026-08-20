@@ -7,6 +7,8 @@ import club.xiaojiawei.hsscript.listener.WorkTimeListener
 import club.xiaojiawei.hsscript.status.PauseStatus
 import club.xiaojiawei.hsscript.status.ScriptStatus
 import club.xiaojiawei.hsscript.strategy.AbstractPhaseStrategy
+import club.xiaojiawei.hsscript.strategy.DeckStrategyActuator
+import club.xiaojiawei.hsscript.strategy.phase.ReplaceCardPhaseStrategy
 import club.xiaojiawei.hsscript.utils.PowerLogUtil
 import club.xiaojiawei.hsscriptbase.config.log
 import club.xiaojiawei.hsscriptbase.enums.StepEnum
@@ -24,17 +26,58 @@ object PowerLogListener :
 
     private val war = WAR
 
+    /** True while an E2E watchdog restart is rebuilding the live game model. */
+    @Volatile
+    var replayingExistingLog: Boolean = false
+
     private const val RESERVE_SIZE_B = 4 * 1024 * 1024
 
     override fun dealOldLog() {
-        logFile?.let {
-            it.seek(it.length())
-        }
         WarEx.reset()
+        PowerLogUtil.resetPendingTagChanges()
+
+        logFile?.let {
+            if (System.getProperty("hs.script.e2e") == "true") {
+                // A watchdog restart must reconstruct the current game before
+                // consuming new lines; otherwise the phase machine starts at
+                // DRAWN_INIT_CARD with no player mapping and never reaches
+                // the live turn handler. The actuator guards below make this
+                // replay state-only and prevent duplicate UI clicks.
+                replayingExistingLog = true
+                try {
+                    log.info { "E2E恢复：从Power.log开头回放当前对局状态" }
+                    it.seek(0)
+                    dealNewLog()
+                } finally {
+                    replayingExistingLog = false
+                    if (war.currentPhase == WarPhaseEnum.REPLACE_CARD) {
+                        ReplaceCardPhaseStrategy.resumeAfterExistingLogReplay()
+                    } else {
+                        ReplaceCardPhaseStrategy.discardAfterExistingLogReplay()
+                    }
+                    DeckStrategyActuator.resumeAfterExistingLogReplay()
+                    log.info {
+                        "E2E恢复完成：当前阶段=${war.currentPhase.comment}，当前步骤=${war.currentTurnStep}"
+                    }
+                }
+            } else {
+                it.seek(it.length())
+            }
+        }
     }
 
     override fun dealNewLog() {
-        while (!PauseStatus.isPause && !AbstractPhaseStrategy.dealing && WorkTimeListener.working) {
+        // During an E2E watchdog restart this method is also used to rebuild
+        // the in-memory model from the beginning of Power.log.  The normal
+        // listener intentionally yields while a phase handler is working, but
+        // applying that gate during replay stops at the first historical turn
+        // and later replays old GAME_OVER/matchmaking lines as if they were
+        // live input.  That creates duplicate queues, false results, and can
+        // make the app appear to close or restart by itself.  Replay must read
+        // through EOF; the live scheduled listener keeps the normal gate.
+        while (!PauseStatus.isPause && WorkTimeListener.working &&
+            (replayingExistingLog || !AbstractPhaseStrategy.dealing)
+        ) {
             logFile?.let {
                 val line = it.readLine()
                 if (line == null) {

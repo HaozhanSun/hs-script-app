@@ -64,6 +64,16 @@ object HubModeStrategy : AbstractModeStrategy<Any?>() {
     val UNCLAIMED_REWARDS_RECT = GameRect(-0.0449, 0.0406, 0.1834, 0.2342)
 
     /**
+     * 新版主界面推荐/促销页的返回按钮。
+     *
+     * 这类页面仍然会被日志识别为主界面，但旧的三个弹窗关闭坐标
+     * 都落在内容区，无法让页面回到模式入口，导致一直重复点击。
+     */
+    val HOME_PROMO_BACK_RECT by lazy {
+        GameRect(0.4041, 0.4575, 0.4083, 0.4410)
+    }
+
+    /**
      * 任务按钮
      */
     val TASK_RECT by lazy {
@@ -111,7 +121,7 @@ object HubModeStrategy : AbstractModeStrategy<Any?>() {
         for (i in 0 until 10) {
             frame = frameReader.tryReadFrame()
             if (frame != null) break
-            Thread.sleep(100)
+            SystemUtil.delay(randomizedTaskDelay(100).toInt())
         }
 
         frame ?: let {
@@ -202,7 +212,7 @@ object HubModeStrategy : AbstractModeStrategy<Any?>() {
             height.toInt(),
             SWP_NOZORDER
         )
-        Thread.sleep(2000L)
+        SystemUtil.delay(randomizedTaskDelay(2000).toInt())
         GameUtil.updateGameRect()
         val frameReader = FrameReader().apply {
             initialize()
@@ -210,10 +220,10 @@ object HubModeStrategy : AbstractModeStrategy<Any?>() {
 
         try {
             HIDE_TASK_RECT.lClick(false)
-            Thread.sleep(2000L)
+            SystemUtil.delay(randomizedTaskDelay(2000).toInt())
             log.info { "进入任务界面" }
             TASK_RECT.lClick(false)
-            Thread.sleep(4000L)
+            SystemUtil.delay(randomizedTaskDelay(4000).toInt())
 
             var currGameTaskRes = ocrTask(frameReader) ?: return
 
@@ -269,7 +279,7 @@ object HubModeStrategy : AbstractModeStrategy<Any?>() {
                 }
             }
 
-            Thread.sleep(1000L)
+            SystemUtil.delay(randomizedTaskDelay(1000).toInt())
             currGameTaskRes = ocrTask(frameReader) ?: return
             currGameTaskRes.dailyTask.getOrNull(dailyIndex)?.let {
                 newDailyTask.getOrNull(dailyIndex)?.desc = it.desc
@@ -299,7 +309,7 @@ object HubModeStrategy : AbstractModeStrategy<Any?>() {
             )
 
             for (i in 0 until 2) {
-                Thread.sleep(2000L)
+                SystemUtil.delay(randomizedTaskDelay(2000).toInt())
                 GameUtil.updateGameRect()
                 HIDE_TASK_RECT.lClick(false)
             }
@@ -315,13 +325,16 @@ object HubModeStrategy : AbstractModeStrategy<Any?>() {
         addEnteredTask(EXTRA_THREAD_POOL.scheduleWithFixedDelay({
             if (PauseStatus.isPause) return@scheduleWithFixedDelay
             log.info { "点击广告弹窗等" }
+            log.info { "尝试关闭主界面促销页" }
+            HOME_PROMO_BACK_RECT.lClick()
+            SystemUtil.delayShortMedium()
             CLOSE_AD1_RECT.lClick()
             SystemUtil.delayShortMedium()
             CLOSE_SETTLEMENT_RECT.lClick()
             SystemUtil.delayShortMedium()
             UNCLAIMED_REWARDS_RECT.lClick()
             SystemUtil.delayShortMedium()
-        }, 5, 2, TimeUnit.SECONDS))
+        }, randomizedTaskDelay(5000), randomizedTaskInterval(2000), TimeUnit.MILLISECONDS))
 
         val runMode = DeckStrategyManager.currentRunMode
         if (runMode != null) {

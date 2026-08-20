@@ -7,6 +7,8 @@ import club.xiaojiawei.hsscript.utils.ConfigExUtil
 import club.xiaojiawei.hsscript.utils.ConfigUtil
 import club.xiaojiawei.hsscript.utils.getBoolean
 import club.xiaojiawei.hsscript.utils.getInt
+import club.xiaojiawei.hsscript.status.RuntimeSafety
+import club.xiaojiawei.hsscriptbase.config.log
 
 
 /**
@@ -17,6 +19,15 @@ import club.xiaojiawei.hsscript.utils.getInt
 class InjectedAfterStarter : AbstractStarter() {
 
     override fun execStart() {
+        if (RuntimeSafety.safeNative || System.getProperty("hs.script.e2e.skip-inject") == "true") {
+            // Do not call the legacy native hook cleanup functions here.  A
+            // stale hook belongs to the previous process and those calls can
+            // terminate this JVM without a Java exception.  The E2E runner
+            // uses java.awt.Robot input and therefore needs no native hook.
+            log.info { "安全运行：跳过全局输入/捕获 native hook，保留 Java 输入" }
+            startNextStarter()
+            return
+        }
         if (ConfigEnum.GAME_LOG_LIMIT.getInt() == -1) {
             CSystemDll.INSTANCE.logHook(true)
         }

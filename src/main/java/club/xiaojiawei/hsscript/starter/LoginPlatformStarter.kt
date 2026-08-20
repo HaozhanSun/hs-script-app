@@ -11,6 +11,7 @@ import club.xiaojiawei.hsscript.utils.GameUtil
 import club.xiaojiawei.hsscript.utils.SystemUtil
 import club.xiaojiawei.hsscriptbase.config.LAUNCH_PROGRAM_THREAD_POOL
 import club.xiaojiawei.hsscriptbase.util.isTrue
+import club.xiaojiawei.hsscriptbase.util.RandomUtil
 import com.sun.jna.platform.win32.WinDef.HWND
 import java.awt.event.KeyEvent
 import java.util.concurrent.TimeUnit
@@ -47,13 +48,13 @@ class LoginPlatformStarter : AbstractStarter() {
                             GameUtil.killLoginPlatform()
                             GameUtil.killPlatform()
                             StarterConfig.starter.start()
-                        }, 1, TimeUnit.SECONDS)
+                        }, RandomUtil.getInteractionDelay(1000).toLong(), TimeUnit.MILLISECONDS)
                         stopTask()
                         return@scheduleWithFixedDelay
                     }
                     input(loginPlatformHWND)
                 }
-            }, 1000, 500, TimeUnit.MILLISECONDS)
+            }, RandomUtil.getInteractionDelay(1000).toLong(), RandomUtil.getInteractionDelay(500).toLong(), TimeUnit.MILLISECONDS)
         )
     }
 
@@ -102,7 +103,7 @@ class LoginPlatformStarter : AbstractStarter() {
     private fun clickLoginButton() {
         log.info { "点击登入按钮" }
         SystemUtil.sendKey(KeyEvent.VK_TAB)
-        SystemUtil.delay(500)
+        SystemUtil.delay(RandomUtil.getInteractionDelay(500))
         SystemUtil.sendKey(KeyEvent.VK_ENTER)
     }
 

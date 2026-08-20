@@ -35,6 +35,10 @@ object GlobalHotkeyListener : HotkeyListener {
     }
 
     private fun register() {
+        if (System.getProperty("hs.script.e2e") == "true") {
+            log.info { "E2E运行：暂时禁用全局热键，避免测试期间外部按键终止脚本" }
+            return
+        }
         if (JIntellitype.isJIntellitypeSupported()) {
             ConfigExUtil.getExitHotKey()?.let {
                 if (it.keyCode != 0) {

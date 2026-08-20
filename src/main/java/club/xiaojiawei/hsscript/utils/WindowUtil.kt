@@ -501,6 +501,10 @@ object WindowUtil {
     fun getStage(windowEnum: WindowEnum?): Stage? = if (windowEnum == null) null else STAGE_MAP[windowEnum]
 
     fun hideLaunchPage() {
+        if (System.getProperty("hs.script.e2e") == "true") {
+            log.info { "E2E运行：跳过原生启动页关闭" }
+            return
+        }
         findHWND("ZLaunch Class", null)?.let { launchWindow ->
             CSystemDll.INSTANCE.quitWindow(launchWindow)
         }
