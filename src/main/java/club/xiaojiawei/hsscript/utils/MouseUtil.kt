@@ -9,8 +9,14 @@ import club.xiaojiawei.hsscript.listener.WorkTimeListener
 import club.xiaojiawei.hsscript.status.Mode
 import club.xiaojiawei.hsscript.status.ScriptStatus
 import club.xiaojiawei.hsscriptbase.enums.ModeEnum
+import club.xiaojiawei.hsscriptbase.util.RandomUtil
 import com.sun.jna.platform.win32.WinDef.HWND
 import java.awt.Point
+import java.util.Random
+import kotlin.math.PI
+import kotlin.math.hypot
+import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
  * 鼠标工具类
@@ -60,15 +66,7 @@ object MouseUtil {
                 if (!WorkTimeListener.working && !ScriptStatus.testMode) return
 
                 if (prevPoint != pos) {
-                    CSystemDll.INSTANCE.simulateHumanMoveMouse(
-                        prevPoint.x,
-                        prevPoint.y,
-                        pos.x,
-                        pos.y,
-                        hwnd,
-                        mouseMovePauseStep,
-                        mouseMode,
-                    )
+                    moveMouseAlongCurvedPath(prevPoint, pos, hwnd, mouseMode)
                     SystemUtil.delayShort()
                 }
                 CSystemDll.INSTANCE.leftClick(pos.x.toLong(), pos.y.toLong(), hwnd, mouseMode)
@@ -96,15 +94,7 @@ object MouseUtil {
                 if ((!WorkTimeListener.working || Mode.currMode !== ModeEnum.GAMEPLAY) && !ScriptStatus.testMode) return
 
                 if (prevPoint != pos) {
-                    CSystemDll.INSTANCE.simulateHumanMoveMouse(
-                        prevPoint.x,
-                        prevPoint.y,
-                        pos.x,
-                        pos.y,
-                        hwnd,
-                        mouseMovePauseStep,
-                        mouseMode,
-                    )
+                    moveMouseAlongCurvedPath(prevPoint, pos, hwnd, mouseMode)
                     SystemUtil.delayShort()
                 }
                 CSystemDll.INSTANCE.rightClick(pos.x.toLong(), pos.y.toLong(), hwnd, mouseMode)
@@ -152,34 +142,124 @@ object MouseUtil {
                 if (validatePoint(endPos)) {
                     SystemUtil.delayShort()
                     if (startPos != endPos) {
-                        CSystemDll.INSTANCE.simulateHumanMoveMouse(
-                            startPos.x,
-                            startPos.y,
-                            endPos.x,
-                            endPos.y,
-                            hwnd,
-                            mouseMovePauseStep,
-                            mouseMode,
-                        )
+                        moveMouseAlongCurvedPath(startPos, endPos, hwnd, mouseMode)
                         savePos(endPos)
                     }
                 }
             } else if (validatePoint(prevPoint)) {
                 if (prevPoint != endPos) {
-                    CSystemDll.INSTANCE.simulateHumanMoveMouse(
-                        prevPoint.x,
-                        prevPoint.y,
-                        endPos.x,
-                        endPos.y,
-                        hwnd,
-                        mouseMovePauseStep,
-                        mouseMode,
-                    )
+                    moveMouseAlongCurvedPath(prevPoint, endPos, hwnd, mouseMode)
                     savePos(endPos)
                 }
             }
         } finally {
             DRIVER_LOCK.unlock()
         }
+    }
+
+    /**
+     * Moves over short native segments that approximate a randomized cubic Bézier curve.
+     * Keeping the native call for each segment preserves the existing input-driver behavior,
+     * while the explicit first and last points guarantee exact endpoints.
+     */
+    private fun moveMouseAlongCurvedPath(
+        startPos: Point,
+        endPos: Point,
+        hwnd: HWND?,
+        mouseMode: Int,
+    ) {
+        val path = generateCurvedPath(startPos, endPos)
+        var previous = path.first()
+        path.drop(1).forEach { target ->
+            if (target != previous) {
+                CSystemDll.INSTANCE.simulateHumanMoveMouse(
+                    previous.x,
+                    previous.y,
+                    target.x,
+                    target.y,
+                    hwnd,
+                    mouseMovePauseStep,
+                    mouseMode,
+                )
+                previous = target
+            }
+        }
+
+        // Keep this guard as a hard endpoint guarantee if the path implementation changes.
+        if (previous != endPos) {
+            CSystemDll.INSTANCE.simulateHumanMoveMouse(
+                previous.x,
+                previous.y,
+                endPos.x,
+                endPos.y,
+                hwnd,
+                mouseMovePauseStep,
+                mouseMode,
+            )
+        }
+    }
+
+    /**
+     * Creates a smooth, randomized route without changing the requested endpoints.
+     * This is kept pure so its geometry can be verified without moving a real cursor.
+     */
+    internal fun generateCurvedPath(
+        startPos: Point,
+        endPos: Point,
+        random: Random = RandomUtil.RANDOM,
+    ): List<Point> {
+        val start = Point(startPos)
+        val end = Point(endPos)
+        val deltaX = (end.x - start.x).toDouble()
+        val deltaY = (end.y - start.y).toDouble()
+        val distance = hypot(deltaX, deltaY)
+
+        if (distance < 2.0) return listOf(start, end)
+
+        val directionX = deltaX / distance
+        val directionY = deltaY / distance
+        val perpendicularX = -directionY
+        val perpendicularY = directionX
+        val bendDirection = if (random.nextBoolean()) 1.0 else -1.0
+        val bend = distance * random.nextDouble(0.14, 0.28) * bendDirection
+        val secondBend = bend * random.nextDouble(0.60, 1.10)
+        val controlOneDistance = distance * random.nextDouble(0.25, 0.40)
+        val controlTwoDistance = distance * random.nextDouble(0.60, 0.78)
+
+        val controlOneX = start.x + directionX * controlOneDistance + perpendicularX * bend
+        val controlOneY = start.y + directionY * controlOneDistance + perpendicularY * bend
+        val controlTwoX = start.x + directionX * controlTwoDistance + perpendicularX * secondBend
+        val controlTwoY = start.y + directionY * controlTwoDistance + perpendicularY * secondBend
+
+        val steps = (distance / 32.0).roundToInt().coerceIn(6, 18)
+        val wobbleAmplitude = distance * random.nextDouble(0.012, 0.035)
+        val wobblePhase = random.nextDouble(0.0, 2.0 * PI)
+        val wobbleCycles = random.nextInt(1, 3)
+        val path = ArrayList<Point>(steps + 1)
+        path += start
+
+        for (index in 1 until steps) {
+            val t = index.toDouble() / steps
+            val easedT = t * t * (3.0 - 2.0 * t)
+            val inverseT = 1.0 - easedT
+            val cubicX = inverseT * inverseT * inverseT * start.x +
+                3.0 * inverseT * inverseT * easedT * controlOneX +
+                3.0 * inverseT * easedT * easedT * controlTwoX +
+                easedT * easedT * easedT * end.x
+            val cubicY = inverseT * inverseT * inverseT * start.y +
+                3.0 * inverseT * inverseT * easedT * controlOneY +
+                3.0 * inverseT * easedT * easedT * controlTwoY +
+                easedT * easedT * easedT * end.y
+            val wobble = sin(PI * t) *
+                sin(2.0 * PI * wobbleCycles * t + wobblePhase) * wobbleAmplitude
+
+            path += Point(
+                (cubicX + perpendicularX * wobble).roundToInt(),
+                (cubicY + perpendicularY * wobble).roundToInt(),
+            )
+        }
+
+        path += end
+        return path
     }
 }
