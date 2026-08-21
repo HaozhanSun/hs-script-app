@@ -13,6 +13,7 @@ import club.xiaojiawei.hsscript.status.DeckStrategyManager
 import club.xiaojiawei.hsscript.status.E2ETrace
 import club.xiaojiawei.hsscript.utils.ConfigUtil
 import club.xiaojiawei.hsscript.utils.GameUtil
+import club.xiaojiawei.hsscript.utils.MulliganScreenshot
 import club.xiaojiawei.hsscriptbase.enums.StepEnum
 import club.xiaojiawei.hsscriptbase.enums.WarPhaseEnum
 import club.xiaojiawei.kt.config.log
@@ -213,6 +214,7 @@ object ReplaceCardPhaseStrategy : AbstractPhaseStrategy() {
                 mulliganStageConfirmed.compareAndSet(false, true)
             ) {
                 log.info { "换牌阶段确认完成：当前玩家MULLIGAN_STATE=DONE" }
+                MulliganScreenshot.capture("post-confirm", WarEx.warCount + 1)
                 E2ETrace.markMulliganCompleted()
             }
         } else if (tagChangeEntity.tag == TagEnum.NEXT_STEP && StepEnum.MAIN_READY.name == tagChangeEntity.value) {
@@ -232,6 +234,15 @@ object ReplaceCardPhaseStrategy : AbstractPhaseStrategy() {
 
     private fun effectiveMyGameId(): String {
         if (war.me.gameId.isNotBlank()) return war.me.gameId
+        // During BEGIN_MULLIGAN the local player's account name can arrive
+        // after the opponent's name.  When the visible-card parser has
+        // already identified the opponent, the local identity is precisely
+        // the other MULLIGAN_STATE entity; do not substitute the first-player
+        // name for it.  FIRST_PLAYER is the opponent whenever the local
+        // player lost the coin toss.
+        if (war.rival.gameId.isNotBlank()) {
+            return "unresolved-local(excluding=${war.rival.gameId})"
+        }
         if (war.me.playerId == "1" && war.firstPlayerGameId.isNotBlank()) {
             return war.firstPlayerGameId
         }
@@ -244,6 +255,18 @@ object ReplaceCardPhaseStrategy : AbstractPhaseStrategy() {
     private fun isMyMulliganEvent(tagChangeEntity: TagChangeEntity): Boolean {
         val myGameId = war.me.gameId
         if (myGameId.isNotBlank()) return tagChangeEntity.entity == myGameId
+
+        // The first-player entity is not a reliable local-player identity:
+        // the opponent may have gone first.  Once the hidden-card parser has
+        // assigned the opponent's game id, classify the other named entity as
+        // ours.  The old fallback treated FIRST_PLAYER as local for player 1,
+        // which made the script click/log the opponent's INPUT and left our
+        // real Mulligan choice untouched until the timeout.
+        val rivalGameId = war.rival.gameId
+        if (rivalGameId.isNotBlank()) {
+            return tagChangeEntity.entity.isNotBlank() &&
+                tagChangeEntity.entity != rivalGameId
+        }
 
         // Before the full-entity card record arrives, the log still tells us
         // which player went first.  If we are player 2, the non-first player

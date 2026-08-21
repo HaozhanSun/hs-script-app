@@ -9,6 +9,7 @@ $scriptLog = Join-Path $logDirectory "hs_script.log"
 $consoleLog = Join-Path $logDirectory "java-console-debug.log"
 $powerLogRoot = "D:\Hearthstone\Logs"
 $e2ePlayerName = if ($env:HS_E2E_PLAYER) { $env:HS_E2E_PLAYER } else { "laz#12793" }
+$gamesRequired = 2
 $maxRestarts = 50
 $runId = "{0}_{1}" -f (Get-Random -Minimum 10000 -Maximum 99999), (Get-Random -Minimum 1000 -Maximum 9999)
 
@@ -22,8 +23,12 @@ Set-Content -Path $consoleLog -Value @(
     "JAR=$jarName",
     "E2E watchdog max restarts=$maxRestarts",
     "E2E run id=$runId",
-    "E2E win required=true",
-    "E2E surrender-after-out-card=false"
+    "E2E wins required=$gamesRequired",
+    "E2E consecutive valid wins required=$gamesRequired",
+    "E2E surrender-after-out-card=false",
+    "E2E alternate-play-surrender=disabled-for-normal-game-gate",
+    "E2E mulligan-screenshot=true",
+    "E2E mulligan-input=SendInput-absolute"
 )
 
 function Write-Trace([string]$message) {
@@ -77,6 +82,36 @@ function Test-ScriptWinMarker {
     return $false
 }
 
+function Test-CurrentRunGameReady([int]$processId) {
+    # A PLAYSTATE line can be produced by Hearthstone after the Java process
+    # was restarted, or by a game that was already running before this test.
+    # Only accept it after this exact JVM has attached to a live gameplay war.
+    if (-not (Test-Path -LiteralPath $scriptLog)) { return $false }
+    $stream = $null
+    $reader = $null
+    try {
+        $stream = [System.IO.File]::Open(
+            $scriptLog,
+            [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::Read,
+            [System.IO.FileShare]::ReadWrite
+        )
+        $length = $stream.Length
+        $stream.Seek([Math]::Max(0L, $length - 1024L * 1024L), [System.IO.SeekOrigin]::Begin) | Out-Null
+        $reader = [System.IO.StreamReader]::new($stream, [System.Text.Encoding]::UTF8, $true, 4096, $true)
+        $pattern = "pid=$processId .*mode=GAMEPLAY inWar=true"
+        while ($null -ne ($line = $reader.ReadLine())) {
+            if ($line -match $pattern) { return $true }
+        }
+        return $false
+    } catch {
+        return $false
+    } finally {
+        if ($reader) { $reader.Dispose() }
+        elseif ($stream) { $stream.Dispose() }
+    }
+}
+
 function Get-PowerLogWinLine {
     if (-not (Test-Path -LiteralPath $powerLogRoot)) { return $null }
     $powerLog = Get-ChildItem -LiteralPath $powerLogRoot -Recurse -Filter "Power.log" -File -ErrorAction SilentlyContinue |
@@ -84,7 +119,7 @@ function Get-PowerLogWinLine {
     if (-not $powerLog) { return $null }
     $winToken = "Entity=$e2ePlayerName tag=PLAYSTATE value=WON"
     return Get-Content -LiteralPath $powerLog.FullName -Tail 400 -ErrorAction SilentlyContinue |
-        Where-Object { $_.Contains($winToken) } | Select-Object -Last 1
+        Where-Object { $_.Contains("GameState.DebugPrintPower()") -and $_.Contains($winToken) } | Select-Object -Last 1
 }
 
 function Get-LatestPowerLog {
@@ -93,45 +128,55 @@ function Get-LatestPowerLog {
         Sort-Object LastWriteTime -Descending | Select-Object -First 1
 }
 
-function Get-PowerLogWinLineAfter([string]$path, [long]$offset) {
-    if (-not $path -or -not (Test-Path -LiteralPath $path)) { return $null }
+function Get-PowerLogWinLinesAfter([string]$path, [long]$offset) {
+    if (-not $path -or -not (Test-Path -LiteralPath $path)) { return @() }
     $winToken = "Entity=$e2ePlayerName tag=PLAYSTATE value=WON"
+    $matches = [System.Collections.Generic.List[string]]::new()
     try {
         $length = (Get-Item -LiteralPath $path).Length
-        if ($length -le $offset) { return $null }
+        if ($length -le $offset) { return @() }
         $stream = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
         try {
             $stream.Seek($offset, [System.IO.SeekOrigin]::Begin) | Out-Null
             $reader = [System.IO.StreamReader]::new($stream, [System.Text.Encoding]::UTF8, $true, 4096, $true)
             try {
                 while ($null -ne ($line = $reader.ReadLine())) {
-                    if ($line.Contains($winToken)) { return $line }
+                    # Power.log repeats each state in a PowerTaskList block.
+                    # Only the canonical GameState record represents the game
+                    # result; counting the replayed PowerTaskList record would
+                    # turn one win into two games.
+                    if ($line.Contains("GameState.DebugPrintPower()") -and $line.Contains($winToken)) {
+                        [void]$matches.Add($line)
+                    }
                 }
             } finally { $reader.Dispose() }
         } finally { $stream.Dispose() }
     } catch { }
-    return $null
+    return $matches.ToArray()
 }
 
 if (-not (Test-Path -LiteralPath $javaPath)) { throw "java.exe was not found: $javaPath" }
 if (-not (Test-Path -LiteralPath $jarPath)) { throw "The script JAR was not found: $jarPath" }
 
 $attempt = 0
-$powerLogWinRecorded = $false
+$powerLogWinLines = [System.Collections.Generic.List[string]]::new()
+$scriptResultLines = [System.Collections.Generic.List[string]]::new()
 $powerLogPath = $null
 $powerLogBaselineOffset = 0L
+$scriptLogBaselineLength = if (Test-Path -LiteralPath $scriptLog) { (Get-Item -LiteralPath $scriptLog).Length } else { 0L }
+$consecutiveValidWins = 0
+$validatedPowerWinCount = 0
 while ($true) {
     $attempt++
     Write-Trace "==== Java attempt $attempt start $(Get-Date -Format o) ===="
     $currentPowerLog = Get-LatestPowerLog
     if ($currentPowerLog) {
-        if ($currentPowerLog.FullName -ne $powerLogPath) {
+        if ($null -eq $powerLogPath -or $currentPowerLog.FullName -ne $powerLogPath) {
             $powerLogPath = $currentPowerLog.FullName
             $powerLogBaselineOffset = $currentPowerLog.Length
             Write-Trace "E2E_POWERLOG_BASELINE path=$powerLogPath offset=$powerLogBaselineOffset"
         } else {
-            $powerLogBaselineOffset = $currentPowerLog.Length
-            Write-Trace "E2E_POWERLOG_BASELINE_REFRESH path=$powerLogPath offset=$powerLogBaselineOffset"
+            Write-Trace "E2E_POWERLOG_BASELINE_KEEP path=$powerLogPath offset=$powerLogBaselineOffset"
         }
     }
     $arguments = @(
@@ -143,6 +188,10 @@ while ($true) {
         "-Dhs.script.e2e.win-required=true",
         "-Dhs.script.e2e.skip-inject=true",
         "-Dhs.script.e2e.real-input=true",
+        "-Dhs.script.e2e.native-click=true",
+        "-Dhs.script.e2e.disable-alternate=true",
+        "-Dhs.script.e2e.mulligan-robot=true",
+        "-Dhs.script.mulligan-screenshot=true",
         "-Dhs.script.e2e.run-id=$runId",
         "-Djna.library.path=$scriptDirectory",
         "-jar",
@@ -167,6 +216,7 @@ while ($true) {
     $stdoutTask = $process.StandardOutput.ReadToEndAsync()
     $stderrTask = $process.StandardError.ReadToEndAsync()
     $winSeen = $false
+    $gameReadySeen = $false
 
     while (-not $process.HasExited) {
         # Do not query MainWindowHandle/MainWindowTitle from the watchdog.
@@ -178,23 +228,74 @@ while ($true) {
         $tail = ""
         if (Test-Path -LiteralPath $scriptLog) {
             $tail = (Get-Content -LiteralPath $scriptLog -Tail 1 -ErrorAction SilentlyContinue) -join " "
-            if (Test-ScriptWinMarker) {
-                $winSeen = $true
+            if (-not $gameReadySeen -and (Test-CurrentRunGameReady $process.Id)) {
+                $gameReadySeen = $true
+                Write-Trace "E2E_GAME_READY pid=$($process.Id) source=current-process-lifecycle"
             }
+            # The application marker is useful diagnostics, but the watchdog
+            # only accepts fresh authoritative PLAYSTATE=WON lines below.
         }
-        if (-not $powerLogWinRecorded) {
-            $powerWinLine = Get-PowerLogWinLineAfter $powerLogPath $powerLogBaselineOffset
-            if ($powerWinLine) {
-                $powerLogWinRecorded = $true
-                $winRecord = "E2E_WIN_RESULT $runId, authoritative Power.log PLAYSTATE=WON: $powerWinLine"
-                Write-Trace $winRecord
-                # Write-Trace is the authoritative watchdog record.  The
-                # application owns hs_script.log and may hold it exclusively;
-                # do not make a successful win depend on appender sharing.
-                $winSeen = $true
+        # Hearthstone creates a fresh per-run Power.log after Java starts.
+        # The pre-launch baseline can therefore point at the previous game;
+        # rotate to the newest file while this exact JVM is still alive and
+        # start that file at offset 0 so its authoritative wins are counted.
+        $latestDuringRun = Get-LatestPowerLog
+        if ($latestDuringRun -and $latestDuringRun.FullName -ne $powerLogPath) {
+            $powerLogPath = $latestDuringRun.FullName
+            $powerLogBaselineOffset = 0L
+            Write-Trace "E2E_POWERLOG_ROTATE path=$powerLogPath offset=0 source=post-java-latest"
+        }
+        if ($gameReadySeen) {
+            $powerWinLines = @(Get-PowerLogWinLinesAfter $powerLogPath $powerLogBaselineOffset)
+            foreach ($powerWinLine in $powerWinLines) {
+                if (-not ($powerLogWinLines -contains $powerWinLine)) {
+                    [void]$powerLogWinLines.Add($powerWinLine)
+                }
             }
+            # Pair the application's accepted E2E result with a fresh
+            # canonical GameState PLAYSTATE=WON line. Any rejected, lost, or
+            # conceded result resets the consecutive-game streak.
+            if (Test-Path -LiteralPath $scriptLog) {
+                try {
+                    $scriptLength = (Get-Item -LiteralPath $scriptLog).Length
+                    if ($scriptLength -lt $scriptLogBaselineLength) {
+                        $scriptLogBaselineLength = 0L
+                    }
+                    if ($scriptLength -gt $scriptLogBaselineLength) {
+                        $stream = [System.IO.File]::Open($scriptLog, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                        try {
+                            $stream.Seek($scriptLogBaselineLength, [System.IO.SeekOrigin]::Begin) | Out-Null
+                            $reader = [System.IO.StreamReader]::new($stream, [System.Text.Encoding]::UTF8, $true, 4096, $true)
+                            try {
+                                while ($null -ne ($resultLine = $reader.ReadLine())) {
+                                    if (-not ($scriptResultLines -contains $resultLine) -and $resultLine.Contains($runId)) {
+                                        [void]$scriptResultLines.Add($resultLine)
+                                        if ($resultLine.Contains("E2E_GAME_RESULT_REJECTED") -or
+                                            $resultLine.Contains("E2E_GAME_RESULT_LOSS") -or
+                                            $resultLine.Contains("E2E_GAME_RESULT_CONCEDED")) {
+                                            $consecutiveValidWins = 0
+                                            $validatedPowerWinCount = $powerLogWinLines.Count
+                                            Write-Trace "E2E_CONSECUTIVE_RESET $runId reason=non-winning-or-rejected-result line=$resultLine"
+                                        } elseif ($resultLine.Contains("E2E_WIN_RESULT")) {
+                                            if ($powerLogWinLines.Count -gt $validatedPowerWinCount) {
+                                                $validatedPowerWinCount++
+                                                $consecutiveValidWins++
+                                                Write-Trace "E2E_WIN_RESULT game=$consecutiveValidWins/$gamesRequired $runId, authoritative Power.log PLAYSTATE=WON paired with accepted script result: $resultLine"
+                                            } else {
+                                                Write-Trace "E2E_WIN_RESULT_UNPAIRED $runId reason=no-new-authoritative-powerlog-win line=$resultLine"
+                                            }
+                                        }
+                                    }
+                                }
+                            } finally { $reader.Dispose() }
+                        } finally { $stream.Dispose() }
+                        $scriptLogBaselineLength = $scriptLength
+                    }
+                } catch { }
+            }
+            $winSeen = $consecutiveValidWins -ge $gamesRequired
         }
-        Write-Trace ("E2E_MONITOR pid={0} alive={1} mainWindowHandle={2} title={3} winSeen={4} tail={5}" -f $process.Id, (-not $process.HasExited), $handle, $title, $winSeen, $tail)
+        Write-Trace ("E2E_MONITOR pid={0} alive={1} mainWindowHandle={2} title={3} wins={4}/{5} authoritativeWins={6} winSeen={7} tail={8}" -f $process.Id, (-not $process.HasExited), $handle, $title, $consecutiveValidWins, $gamesRequired, $powerLogWinLines.Count, $winSeen, $tail)
         if ($winSeen) { break }
         Start-Sleep -Seconds 5
     }
@@ -208,16 +309,13 @@ while ($true) {
     if ($stderr) { Write-Trace ("JAVA_STDERR_BEGIN attempt=$attempt`n$stderr`nJAVA_STDERR_END attempt=$attempt") }
     Write-Trace "==== Java attempt $attempt exit $(Get-Date -Format o) code=$($process.ExitCode) winSeen=$winSeen ===="
 
-    if (-not $winSeen -and (Test-Path -LiteralPath $scriptLog)) {
-        $winSeen = Test-ScriptWinMarker
-    }
     if ($winSeen) {
-        Write-Trace "==== E2E win marker found; watchdog complete ===="
+        Write-Trace "==== E2E $gamesRequired authoritative win markers found; watchdog complete ===="
         exit 0
     }
 
     if ($attempt -gt $maxRestarts) {
-        Write-Trace "==== watchdog exhausted without E2E win marker ===="
+        Write-Trace "==== watchdog exhausted without $gamesRequired authoritative E2E win markers ===="
         exit 20
     }
     Write-Trace "==== restarting Java after premature exit or non-win result; retry=$attempt ===="

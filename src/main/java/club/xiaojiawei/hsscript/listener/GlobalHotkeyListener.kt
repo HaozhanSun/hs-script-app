@@ -21,9 +21,19 @@ object GlobalHotkeyListener : HotkeyListener {
 
     private const val HOT_KEY_EXIT = 111
 
-    private const val HOT_KEY_PAUSE = 222
+    private const val HOT_KEY_TOGGLE = 222
 
     private const val HOT_KEY_CONSOLE = 333
+
+    private const val HOT_KEY_START_F1 = 444
+
+    private const val HOT_KEY_PAUSE_F2 = 445
+
+    // Windows virtual-key codes.  F1/F2 are deliberately fixed controls so
+    // they work even when the configurable legacy toggle key is unset.
+    private const val VK_F1 = 0x70
+
+    private const val VK_F2 = 0x71
 
     init {
         JIntellitype.getInstance().addHotKeyListener(this)
@@ -35,29 +45,38 @@ object GlobalHotkeyListener : HotkeyListener {
     }
 
     private fun register() {
-        if (System.getProperty("hs.script.e2e") == "true") {
-            log.info { "E2E运行：暂时禁用全局热键，避免测试期间外部按键终止脚本" }
-            return
-        }
         if (JIntellitype.isJIntellitypeSupported()) {
+            val hotkey = JIntellitype.getInstance()
+
+            runCatching {
+                hotkey.registerHotKey(HOT_KEY_START_F1, 0, VK_F1)
+                log.info { "固定开始热键：F1" }
+            }.onFailure { error ->
+                log.warn(error) { "注册固定开始热键 F1 失败" }
+            }
+
+            runCatching {
+                hotkey.registerHotKey(HOT_KEY_PAUSE_F2, 0, VK_F2)
+                log.info { "固定暂停热键：F2" }
+            }.onFailure { error ->
+                log.warn(error) { "注册固定暂停热键 F2 失败" }
+            }
+
             ConfigExUtil.getExitHotKey()?.let {
                 if (it.keyCode != 0) {
-                    JIntellitype.getInstance()
-                        .registerHotKey(HOT_KEY_EXIT, it.modifier, it.keyCode)
+                    hotkey.registerHotKey(HOT_KEY_EXIT, it.modifier, it.keyCode)
                     log.info { "退出热键：$it" }
                 }
             }
             ConfigExUtil.getPauseHotKey()?.let {
                 if (it.keyCode != 0) {
-                    JIntellitype.getInstance()
-                        .registerHotKey(HOT_KEY_PAUSE, it.modifier, it.keyCode)
-                    log.info { "开始/暂停热键：$it" }
+                    hotkey.registerHotKey(HOT_KEY_TOGGLE, it.modifier, it.keyCode)
+                    log.info { "可配置开始/暂停切换热键：$it" }
                 }
             }
             if (ConfigUtil.getBoolean(ConfigEnum.ENABLE_CONSOLE_HOTKEY)){
                 val hotKey = HotKey(JIntellitypeConstants.MOD_ALT, 'A'.code)
-                JIntellitype.getInstance()
-                    .registerHotKey(HOT_KEY_CONSOLE, hotKey.modifier, hotKey.keyCode)
+                hotkey.registerHotKey(HOT_KEY_CONSOLE, hotKey.modifier, hotKey.keyCode)
                 log.info { "控制台热键：${hotKey}" }
             }
         } else {
@@ -67,8 +86,19 @@ object GlobalHotkeyListener : HotkeyListener {
 
     private fun unregister() {
         if (JIntellitype.isJIntellitypeSupported()) {
-            JIntellitype.getInstance().unregisterHotKey(HOT_KEY_PAUSE)
-            JIntellitype.getInstance().unregisterHotKey(HOT_KEY_EXIT)
+            val hotkey = JIntellitype.getInstance()
+            hotkey.unregisterHotKey(HOT_KEY_START_F1)
+            hotkey.unregisterHotKey(HOT_KEY_PAUSE_F2)
+            hotkey.unregisterHotKey(HOT_KEY_TOGGLE)
+            hotkey.unregisterHotKey(HOT_KEY_EXIT)
+            hotkey.unregisterHotKey(HOT_KEY_CONSOLE)
+        }
+    }
+
+    private fun setPauseState(paused: Boolean, source: String) {
+        PauseStatus.isPause = paused
+        log.info {
+            "捕捉到热键[$source]，${if (paused) "暂停脚本" else "开始脚本"}"
         }
     }
 
@@ -78,6 +108,10 @@ object GlobalHotkeyListener : HotkeyListener {
      */
     override fun onHotKey(i: Int) {
         when (i) {
+            HOT_KEY_START_F1 -> setPauseState(false, "F1")
+
+            HOT_KEY_PAUSE_F2 -> setPauseState(true, "F2")
+
             HOT_KEY_EXIT -> {
                 SystemUtil.notice("捕捉到热键，关闭程序")
                 log.info { "捕捉到热键，关闭程序" }
@@ -85,19 +119,7 @@ object GlobalHotkeyListener : HotkeyListener {
                 SystemUtil.shutdownSoft()
             }
 
-            HOT_KEY_PAUSE -> {
-                if (!PauseStatus.isPause) {
-                    log.info { "捕捉到热键,停止脚本" }
-                    Thread.ofVirtual().name("Pause VThread").start {
-                        PauseStatus.isPause = true
-                    }
-                } else {
-                    log.info { "捕捉到热键,开始脚本" }
-                    Thread.ofVirtual().name("Start VThread").start {
-                        PauseStatus.isPause = false
-                    }
-                }
-            }
+            HOT_KEY_TOGGLE -> setPauseState(!PauseStatus.isPause, "可配置切换键")
 
             HOT_KEY_CONSOLE -> {
                 CSystemDll.INSTANCE.developer(true)

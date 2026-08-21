@@ -1,6 +1,8 @@
 package club.xiaojiawei.hsscript.strategy
 
 import club.xiaojiawei.hsscript.enums.ConfigEnum
+import club.xiaojiawei.hsscript.bean.GameRect
+import club.xiaojiawei.hsscript.bean.single.WarEx
 import club.xiaojiawei.hsscript.listener.log.PowerLogListener
 import club.xiaojiawei.hsscript.status.DeckStrategyManager
 import club.xiaojiawei.hsscript.status.E2ETrace
@@ -8,6 +10,7 @@ import club.xiaojiawei.hsscript.status.Mode
 import club.xiaojiawei.hsscript.status.PauseStatus
 import club.xiaojiawei.hsscript.utils.ConfigUtil
 import club.xiaojiawei.hsscript.utils.GameUtil
+import club.xiaojiawei.hsscript.utils.MulliganScreenshot
 import club.xiaojiawei.hsscript.utils.SystemUtil
 import club.xiaojiawei.hsscript.utils.go
 import club.xiaojiawei.hsscriptbase.config.log
@@ -169,26 +172,74 @@ object DeckStrategyActuator {
                 "换牌选择：换掉=${cardsToReplace.joinToString { mulliganCardLabel(it) }}；" +
                     "保留=${cardsToKeep.joinToString { mulliganCardLabel(it) }}"
             }
-            for (i in me.handArea.cards.indices) {
-                val card = me.handArea.cards[i]
+            // Match the public implementation's coordinate contract: keep
+            // the original hand index and use the live hand size to select
+            // the three- or four-card opening-hand layout. The coin is not a
+            // replacement candidate, but it must not be removed before the
+            // visual index is calculated.
+            val handCards = me.handArea.cards.toList()
+            val handSize = me.handArea.cardSize()
+            val visibleMulliganCards = handCards.filter { it.cardId != COIN_CARD_ID }
+            val mulliganUsesFourSlotLayout = handSize >= 4
+            val mulliganLayout = when {
+                mulliganUsesFourSlotLayout -> "FOUR_SLOT_WITH_COIN_OR_FULL_HAND"
+                visibleMulliganCards.size == 3 -> "THREE_DISCOVER"
+                else -> "HAND_FALLBACK"
+            }
+            val mulliganCardRect: (Int) -> GameRect = { handIndex ->
+                when {
+                    mulliganUsesFourSlotLayout -> GameUtil.getFourDiscoverCardRect(handIndex.coerceIn(0, 3))
+                    handSize == 3 -> GameUtil.getThreeDiscoverCardRect(handIndex.coerceIn(0, 2))
+                    else -> GameUtil.getMyHandCardRect(handIndex, handSize)
+                }
+            }
+            val mulliganCardIndices = handCards.indices.filter { handCards[it].cardId != COIN_CARD_ID }
+            val mulliganClickPositions = mulliganCardIndices.map { mulliganCardRect(it).getCenterClickPos() }
+            val mulliganUiReady = MulliganScreenshot.awaitInteractiveHand(mulliganClickPositions)
+            if (!mulliganUiReady) {
+                log.warn {
+                    "换牌UI未检测到目标数量的稳定可交互卡牌边框，放弃本次盲点输入和确认，等待阶段超时保护"
+                }
+                return false
+            }
+            // Capture only after the visual readiness probe so this evidence
+            // is the real opening-hand screen rather than the transition out
+            // of matchmaking.
+            MulliganScreenshot.capture("before-selection", WarEx.warCount + 1)
+            for (handIndex in handCards.indices) {
+                val card = handCards[handIndex]
                 if (card.cardId == COIN_CARD_ID) continue
-                if (!copyHandCards.contains(card)) {
+                if (!copyHandCards.contains(card) && mulliganUiReady) {
                     log.info {
                         "换掉起始卡牌：【entityId:${card.entityId}，entityName:${card.entityName}，" +
                             "cardId:${card.cardId}，cost=${card.cost}】"
                     }
-                    // Mulligan cards are in the player's fanned hand, not in
-                    // the three/four-card discover layout.  The old call to
-                    // chooseDiscoverCard() clicked the discover coordinates,
-                    // so the log claimed a mulligan while the hand remained
-                    // unchanged. Use the hand layout for the current hand
-                    // size and record the exact click target.
-                    val handSize = me.handArea.cardSize()
+                    // The opening cards are centered like a discover choice;
+                    // the normal fanned-hand coordinates are only valid after
+                    // the mulligan stage has completed.
                     log.info {
                         "MULLIGAN_ACTION cardId=${card.cardId} cost=${card.cost} " +
-                            "index=$i handSize=$handSize target=MY_HAND_CARD"
+                            "index=$handIndex handSize=$handSize visibleSize=${visibleMulliganCards.size} " +
+                            "layout=$mulliganLayout target=INITIAL_HAND_CARD"
                     }
-                    GameUtil.getMyHandCardRect(i, handSize).lClick()
+                    val target = mulliganCardRect(handIndex)
+                    val clickPos = target.getCenterClickPos()
+                    // Use the original public action path. It preserves the
+                    // original hand index/layout mapping and calls GameRect
+                    // lClick(), which is the upstream input primitive.
+                    GameUtil.chooseDiscoverCard(handIndex, handSize)
+                    var selectionVerified = MulliganScreenshot.awaitCardSelected(clickPos)
+                    log.info {
+                        "MULLIGAN_INPUT_SENT cardId=${card.cardId} index=$handIndex " +
+                            "pos=(${clickPos.x},${clickPos.y}) accepted=true verifiedRedX=$selectionVerified"
+                    }
+                    if (!selectionVerified) {
+                        log.warn {
+                            "MULLIGAN_INPUT_ABORTED cardId=${card.cardId} index=$handIndex reason=red-x-not-observed"
+                        }
+                        return false
+                    }
+                    MulliganScreenshot.capture("after-selection-$handIndex", WarEx.warCount + 1)
                     SystemUtil.delayShortMedium()
                 }
             }
@@ -196,15 +247,14 @@ object DeckStrategyActuator {
                 "MULLIGAN_DECISION_SUBMITTED replace=${cardsToReplace.size} " +
                     "keep=${cardsToKeep.size} rule=cost>2-replace,cost<=2-keep"
             }
+            log.info { "换牌选择已完成，按上游流程执行确认动作" }
             log.info { "执行换牌策略完毕" }
             checkSurrender()
             return true
         } finally {
-            // The game can leave MULLIGAN immediately after the selected
-            // cards are submitted. The phase transition cancels this worker,
-            // so cleanup clicks must not turn an already completed mulligan
-            // into a failed action or prevent the E2E milestone from being
-            // recorded.
+            // Preserve the upstream confirm cleanup. The phase can transition
+            // before the worker sees it; these clicks target only the confirm
+            // control and use the shared randomized short delay.
             try {
                 for (i in 0..2) {
                     if (Thread.currentThread().isInterrupted) break
@@ -214,11 +264,12 @@ object DeckStrategyActuator {
                 if (!Thread.currentThread().isInterrupted) {
                     GameUtil.CENTER_RECT.lClick(false)
                 }
+                log.info { "自动换牌确认已提交" }
             } catch (e: InterruptedException) {
                 Thread.currentThread().interrupt()
-                log.info { "换牌确认清理在回合切换时被中断，按已完成处理" }
-            } catch (t: Throwable) {
-                log.warn(t) { "换牌确认清理失败，保留已提交的换牌结果" }
+                log.warn { "自动换牌确认被中断" }
+            } catch (e: Throwable) {
+                log.warn(e) { "自动换牌确认清理动作失败" }
             }
         }
     }
@@ -259,17 +310,16 @@ object DeckStrategyActuator {
             return
         }
 
-        log.info { "执行出牌策略" }
-
         try {
-            war.me.safeRun {
-                log.info { "回合开始可用水晶数：" + it.usableResource }
-            }
             val strategy = DeckStrategyManager.currentDeckStrategy
-            log.info { "开始调用卡组策略：${strategy?.name() ?: "无"}" }
+            war.me.safeRun {
+                log.info {
+                    "决策：${strategy?.name() ?: "无策略"}，水晶=${it.usableResource}，手牌=${it.handArea.cards.size}"
+                }
+            }
             try {
                 strategy?.executeOutCard()
-                log.info { "执行出牌策略完毕" }
+                log.info { "决策：本回合动作已提交" }
                 checkSurrender()
             } catch (t: Throwable) {
                 // A strategy/plugin must not strand the game on our turn.

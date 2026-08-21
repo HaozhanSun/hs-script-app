@@ -19,6 +19,7 @@ import club.xiaojiawei.hsscriptbase.enums.ModeEnum
 import club.xiaojiawei.hsscriptbase.enums.RunModeEnum
 import club.xiaojiawei.hsscriptbase.util.RandomUtil
 import club.xiaojiawei.hsscriptstrategysdk.DeckStrategy
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 
 /**
@@ -206,6 +207,37 @@ object TournamentModeStrategy : AbstractModeStrategy<Any?>() {
         log.info { "确认补全后再次点击开始" }
         START_RECT.lClick()
         generateTimer()
+        scheduleMatchmakingDialogRecovery()
+    }
+
+    /**
+     * A failed opponent connection can leave a modal confirmation dialog on
+     * top of the tournament screen long before the normal matchmaking timeout
+     * fires.  It is safe to probe this centered button while the mode is still
+     * TOURNAMENT, but never keep probing after a game starts.
+     */
+    private fun scheduleMatchmakingDialogRecovery() {
+        var attempts = 0
+        lateinit var recoveryTask: ScheduledFuture<*>
+        recoveryTask = EXTRA_THREAD_POOL.scheduleWithFixedDelay(
+            LRunnable {
+                if (PauseStatus.isPause || Mode.currMode !== ModeEnum.TOURNAMENT) {
+                    recoveryTask.cancel(false)
+                    return@LRunnable
+                }
+                attempts++
+                if (attempts > 20) {
+                    log.info { "匹配入口弹窗恢复结束：未再检测到可处理对话框" }
+                    recoveryTask.cancel(false)
+                    return@LRunnable
+                }
+                log.info { "匹配入口弹窗恢复尝试 #$attempts" }
+                ERROR_RECT.lClickCenter(false)
+            },
+            800,
+            1_000,
+            TimeUnit.MILLISECONDS,
+        )
     }
 
     /**

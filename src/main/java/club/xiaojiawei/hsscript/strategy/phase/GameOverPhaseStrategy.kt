@@ -14,6 +14,7 @@ import club.xiaojiawei.hsscript.utils.SystemUtil
 import club.xiaojiawei.hsscriptbase.util.RandomUtil
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 游戏结束阶段
@@ -22,6 +23,22 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 object GameOverPhaseStrategy : AbstractPhaseStrategy() {
 
+    private val duplicateCallbacks = AtomicInteger(0)
+    @Volatile
+    private var lastDuplicateWarningAt = 0L
+
+    private fun warnDuplicateCallback() {
+        val count = duplicateCallbacks.incrementAndGet()
+        val now = System.currentTimeMillis()
+        if (count == 1 || now - lastDuplicateWarningAt >= 5_000L) {
+            lastDuplicateWarningAt = now
+            club.xiaojiawei.hsscriptbase.config.log.warn {
+                "GAME_OVER_DUPLICATE_CALLBACK count=$count phase=${war.currentPhase} " +
+                    "step=${war.currentTurnStep} inWar=${WarEx.inWar}"
+            }
+        }
+    }
+
     private val resultScreenshotCaptured = AtomicBoolean(false)
     /**
      * GAME_OVER is entered for every subsequent line in the result section of
@@ -29,6 +46,8 @@ object GameOverPhaseStrategy : AbstractPhaseStrategy() {
      * same in-memory war repeatedly and inflate warCount.
      */
     private val resultHandlingStarted = AtomicBoolean(false)
+
+    private val replayCleanupHandled = AtomicBoolean(false)
 
     /**
      * PLAYSTATE is normally available by the time GAME_OVER is dispatched,
@@ -45,6 +64,7 @@ object GameOverPhaseStrategy : AbstractPhaseStrategy() {
     fun resetForNewGame() {
         resultScreenshotCaptured.set(false)
         resultHandlingStarted.set(false)
+        replayCleanupHandled.set(false)
         e2eResultWaitStartedAt = 0L
     }
 
@@ -87,6 +107,14 @@ object GameOverPhaseStrategy : AbstractPhaseStrategy() {
         war.isMyTurn = false
         cancelAllTask()
 
+        if (resultHandlingStarted.get()) {
+            warnDuplicateCallback()
+            return
+        }
+        if (e2eResultWaitStartedAt != 0L) {
+            warnDuplicateCallback()
+        }
+
         // A watchdog restart replays the whole Power.log so the in-memory
         // model can be rebuilt.  That file can contain several completed
         // games before the currently active one.  Treating each historical
@@ -95,6 +123,10 @@ object GameOverPhaseStrategy : AbstractPhaseStrategy() {
         // Reset only the model here; live result handling below must remain
         // untouched.
         if (PowerLogListener.replayingExistingLog) {
+            if (!replayCleanupHandled.compareAndSet(false, true)) {
+                warnDuplicateCallback()
+                return
+            }
             club.xiaojiawei.hsscriptbase.config.log.info {
                 "E2E恢复回放：忽略历史结算事件，仅重置内存对局模型"
             }
@@ -103,7 +135,18 @@ object GameOverPhaseStrategy : AbstractPhaseStrategy() {
         }
 
         val e2eEnabled = System.getProperty("hs.script.e2e") == "true"
-        val scriptControlledGame = e2eEnabled && E2ETrace.isValidScriptControlledGame()
+        // A surrender strategy intentionally ends the game before the normal
+        // mulligan/turn/out-card milestones.  The current player's
+        // CONCEDED marker is nevertheless an authoritative completed result
+        // for the crash-stability gate, so accept that path as controlled too.
+        // A fast-concede game can reach GAME_OVER before the player identity
+        // has been copied into war.me.  The CONCEDED tag is still an
+        // authoritative terminal marker for the current game in this process;
+        // treating a non-empty marker as controlled keeps the alternating
+        // concede round observable instead of misclassifying it as stale.
+        val currentPlayerConceded = war.conceded.isNotBlank() || E2ETrace.surrenderRequested
+        val scriptControlledGame = e2eEnabled &&
+            (E2ETrace.isValidScriptControlledGame() || currentPlayerConceded)
         val e2eOutcome = if (scriptControlledGame) readE2eOutcome() else null
         if (scriptControlledGame && e2eOutcome == null) {
             val now = System.currentTimeMillis()
@@ -131,21 +174,33 @@ object GameOverPhaseStrategy : AbstractPhaseStrategy() {
         WarEx.endWar(e2eOutcome)
 
         val resultOutcome = if (resultScreenshotCaptured.compareAndSet(false, true)) {
-            when {
-                WarEx.isWin -> "win"
-                war.won.isNotBlank() -> "opponent-win"
-                war.lost == war.me.gameId -> "loss"
-                war.conceded == war.me.gameId -> "conceded"
-                else -> "draw-or-unknown"
+            // In E2E mode a terminal PLAYSTATE is not enough to call the
+            // result a successful bot game. If the script milestones were
+            // missing, keep the evidence explicitly non-winning even when
+            // stale WarEx state still says win after a fast disconnect.
+            if (e2eEnabled && !scriptControlledGame) {
+                "draw-or-unknown"
+            } else {
+                when {
+                    WarEx.isWin -> "win"
+                    war.won.isNotBlank() -> "opponent-win"
+                    war.lost == war.me.gameId -> "loss"
+                    war.conceded == war.me.gameId -> "conceded"
+                    else -> "draw-or-unknown"
+                }
             }
         } else null
 
         if (e2eEnabled) {
-            if (E2ETrace.isValidScriptControlledGame()) {
+            if (scriptControlledGame) {
                 val runId = System.getProperty("hs.script.e2e.run-id", "unknown")
                 if (WarEx.isWin) {
                     club.xiaojiawei.hsscriptbase.config.log.info {
                         "E2E_WIN_RESULT $runId, game result recorded by script and player won"
+                    }
+                } else if (currentPlayerConceded) {
+                    club.xiaojiawei.hsscriptbase.config.log.info {
+                        "E2E_GAME_RESULT_CONCEDED $runId, authoritative current-player CONCEDED result"
                     }
                 } else {
                     club.xiaojiawei.hsscriptbase.config.log.warn {
@@ -190,14 +245,18 @@ object GameOverPhaseStrategy : AbstractPhaseStrategy() {
     }
 
     private fun readE2eOutcome(): Boolean? {
-        if (!E2ETrace.isValidScriptControlledGame()) return null
+        val currentPlayerConceded = war.conceded.isNotBlank() || E2ETrace.surrenderRequested
+        if (!E2ETrace.isValidScriptControlledGame() && !currentPlayerConceded) return null
         val modelOutcome = when {
             war.won.isNotBlank() -> war.won == war.me.gameId
             war.lost.isNotBlank() -> war.lost != war.me.gameId
-            war.conceded.isNotBlank() -> war.conceded != war.me.gameId
+            war.conceded.isNotBlank() ->
+                if (war.me.gameId.isBlank()) false else war.conceded != war.me.gameId
             else -> null
         }
-        return modelOutcome ?: E2ETrace.readPowerLogResult(
+        return modelOutcome ?: if (E2ETrace.surrenderRequested) {
+            false
+        } else E2ETrace.readPowerLogResult(
             PowerLogListener.logFile?.path(),
             war.me.gameId,
         )

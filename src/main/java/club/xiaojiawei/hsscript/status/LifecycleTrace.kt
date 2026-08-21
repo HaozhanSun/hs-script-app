@@ -4,18 +4,26 @@ import club.xiaojiawei.hsscript.bean.single.WarEx
 import club.xiaojiawei.hsscript.listener.log.PowerLogListener
 import club.xiaojiawei.hsscript.listener.WorkTimeListener
 import club.xiaojiawei.hsscript.strategy.AbstractPhaseStrategy
+import club.xiaojiawei.hsscript.utils.GameUtil
 import club.xiaojiawei.hsscriptbase.config.log
+import club.xiaojiawei.hsscriptbase.enums.WarPhaseEnum
 
 /**
  * Low-noise process/window heartbeat used to distinguish a hidden JavaFX
  * window from a terminated JVM or an unhandled worker-thread failure.
  */
 object LifecycleTrace {
+    private const val GAME_OVER_STUCK_TIMEOUT_MS = 30_000L
+
     @Volatile
     private var mainWindowShowing = false
 
     @Volatile
     private var running = false
+
+    private var gameOverStuckSince = 0L
+    private var gameOverStuckLogPosition = Long.MIN_VALUE
+    private var gameOverRecoveryRequested = false
 
     fun start() {
         if (running) return
@@ -23,6 +31,7 @@ object LifecycleTrace {
         Thread {
             var lastState = ""
             while (running) {
+                detectStuckGameOver()
                 val state = snapshot()
                 if (state != lastState) {
                     log.info { "LIFECYCLE_STATE $state" }
@@ -57,6 +66,48 @@ object LifecycleTrace {
 
     fun mark(reason: String) {
         log.info { "LIFECYCLE_EVENT pid=${ProcessHandle.current().pid()} reason=$reason" }
+    }
+
+    /**
+     * Process liveness is not enough: a JavaFX window can remain visible while
+     * the phase machine is wedged.  A GAME_OVER state with no active war and
+     * an unchanged Power.log cursor for 30 seconds is an actionable anomaly.
+     * In E2E mode, schedule the bounded stale-result-page recovery task once.
+     */
+    private fun detectStuckGameOver() {
+        val phase = WarEx.war.currentPhase
+        val position = PowerLogListener.logFile?.getPosition() ?: Long.MIN_VALUE
+        if (phase != WarPhaseEnum.GAME_OVER || WarEx.inWar || position == Long.MIN_VALUE) {
+            gameOverStuckSince = 0L
+            gameOverStuckLogPosition = Long.MIN_VALUE
+            gameOverRecoveryRequested = false
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        if (gameOverStuckLogPosition != position) {
+            gameOverStuckLogPosition = position
+            gameOverStuckSince = now
+            gameOverRecoveryRequested = false
+            return
+        }
+        if (gameOverStuckSince == 0L) gameOverStuckSince = now
+
+        val stuckFor = now - gameOverStuckSince
+        if (stuckFor >= GAME_OVER_STUCK_TIMEOUT_MS && !gameOverRecoveryRequested) {
+            gameOverRecoveryRequested = true
+            log.warn {
+                "LIFECYCLE_ANOMALY phase=GAME_OVER inWar=false " +
+                    "powerLogPosition=$position stuckForMs=$stuckFor " +
+                    "replaying=${PowerLogListener.replayingExistingLog}"
+            }
+            if (System.getProperty("hs.script.e2e") == "true") {
+                runCatching { GameUtil.dismissStaleGameEndScreen() }
+                    .onFailure { error ->
+                        log.warn(error) { "LIFECYCLE_ANOMALY stale-result recovery scheduling failed" }
+                    }
+            }
+        }
     }
 
     private fun snapshot(): String = runCatching {

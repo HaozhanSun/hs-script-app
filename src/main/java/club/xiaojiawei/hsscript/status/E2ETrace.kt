@@ -28,6 +28,10 @@ object E2ETrace {
     @Volatile
     var outCardStarted: Boolean = false
 
+    /** Set only when this JVM requests surrender for the current live game. */
+    @Volatile
+    var surrenderRequested: Boolean = false
+
     @Volatile
     var resultRecorded: Boolean = false
 
@@ -79,10 +83,15 @@ object E2ETrace {
         persist()
     }
 
+    fun markSurrenderRequested() {
+        surrenderRequested = true
+    }
+
     fun resetForNewGame() {
         mulliganCompleted = false
         ourTurnSeen = false
         outCardStarted = false
+        surrenderRequested = false
         resultRecorded = false
         winRecorded = false
         runCatching { stateFile?.delete() }

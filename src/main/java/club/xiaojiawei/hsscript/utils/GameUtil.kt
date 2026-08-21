@@ -14,6 +14,7 @@ import club.xiaojiawei.hsscript.status.Mode
 import club.xiaojiawei.hsscript.status.RuntimeSafety
 import club.xiaojiawei.hsscript.status.PauseStatus
 import club.xiaojiawei.hsscript.status.ScriptStatus
+import club.xiaojiawei.hsscript.status.E2ETrace
 import club.xiaojiawei.hsscript.utils.GameUtil.CHOOSE_ONE_RECTS
 import club.xiaojiawei.hsscript.utils.SystemUtil.delay
 import club.xiaojiawei.hsscriptbase.bean.LRunnable
@@ -65,6 +66,14 @@ object GameUtil {
     val RIGHT_CENTER_RECT: GameRect by lazy { GameRect(0.4, 0.5, 0.1, -0.1) }
 
     val CONFIRM_RECT: GameRect by lazy { GameRect(-0.0546, 0.0601, 0.2709, 0.3222) }
+
+    /**
+     * The mulligan confirm button's lower visual glow is not consistently
+     * clickable across client builds. Keep the randomized click in the
+     * narrow, reliable upper-center hit area. The small range preserves
+     * natural variation without wandering outside the actual hit target.
+     */
+    val MULLIGAN_CONFIRM_RECT: GameRect by lazy { GameRect(-0.0025, 0.0025, 0.2900, 0.2950) }
 
     val END_TURN_RECT: GameRect by lazy { GameRect(0.3700, 0.4525, -0.0572, -0.0181) }
 
@@ -180,6 +189,9 @@ object GameUtil {
 
     private val FOUR_DISCOVER_RECTS by lazy {
         arrayOf(
+            // The four-card opening hand uses the compact horizontal
+            // selection layout in the current client.  At 1920x1080 the
+            // centers are approximately x=577, 834, 1090, and 1345.
             GameRect(-0.3332, -0.1911, -0.1702, 0.1160),
             GameRect(-0.1570, -0.0149, -0.1702, 0.1160),
             GameRect(0.0182, 0.1603, -0.1702, 0.1160),
@@ -568,6 +580,9 @@ object GameUtil {
 //        ScriptStaticData.ROBOT.keyPress(27);
 //        ScriptStaticData.ROBOT.keyRelease(27);
         if (gameEndTasks.isNotEmpty()) return
+        if (System.getProperty("hs.script.e2e") == "true") {
+            E2ETrace.markSurrenderRequested()
+        }
         log.info { "触发投降" }
         val warCount = WarEx.warCount
         delay(RandomUtil.getActionInterval(1000))
@@ -741,8 +756,20 @@ object GameUtil {
                 .start()
             val output = process.inputStream.bufferedReader().use { it.readText() }
             process.waitFor(3, TimeUnit.SECONDS)
-            output.lineSequence().any { it.contains(expected, ignoreCase = true) }
-        }.getOrDefault(false)
+            val found = output.lineSequence().any { line ->
+                line.trimStart().startsWith("\"$expected\"", ignoreCase = true) ||
+                    line.trimStart().startsWith(expected, ignoreCase = true)
+            }
+            if (System.getProperty("hs.script.e2e") == "true") {
+                log.info { "E2E_PROCESS_CHECK expected=$expected processHandle=$processHandleFound tasklistFound=$found" }
+            }
+            found
+        }.getOrElse {
+            if (System.getProperty("hs.script.e2e") == "true") {
+                log.warn(it) { "E2E_PROCESS_CHECK_FAILED expected=$expected" }
+            }
+            false
+        }
     }
 
     private fun terminateProcessSafely(processPath: String): Boolean {
@@ -787,12 +814,21 @@ object GameUtil {
     }
 
     fun findGameHWND(): WinDef.HWND? {
+        // Find the visible title first.  The launcher can leave a valid
+        // Hearthstone window with a class name different from UnityWndClass;
+        // relying on the class caused the E2E runner to repeatedly relaunch a
+        // game that was already on screen.
         val hwnd =
-            (SystemUtil.findHWND("UnityWndClass", GAME_CN_NAME) ?: SystemUtil.findHWND("UnityWndClass", GAME_US_NAME)
-            ?: if (isE2ERun()) null else CSystemDll.INSTANCE.findWindowsByProcessName(GAME_PROGRAM_NAME)) ?: SystemUtil.findHWND(
-                null,
-                GAME_CN_NAME
-            ) ?: SystemUtil.findHWND(null, GAME_US_NAME)
+            (SystemUtil.findHWND(null, GAME_CN_NAME) ?: User32.INSTANCE.FindWindow(null, GAME_CN_NAME)
+            ?: SystemUtil.findHWND(null, GAME_US_NAME) ?: User32.INSTANCE.FindWindow(null, GAME_US_NAME)
+            ?: SystemUtil.findHWND("UnityWndClass", GAME_CN_NAME) ?: SystemUtil.findHWND("UnityWndClass", GAME_US_NAME)
+            ?: if (isE2ERun()) null else CSystemDll.INSTANCE.findWindowsByProcessName(GAME_PROGRAM_NAME))
+        if (isE2ERun()) {
+            log.info {
+                "E2E_WINDOW_DISCOVERY title=${if (hwnd == null) "none" else "found"} " +
+                    "handle=${hwnd ?: "null"} process=$GAME_PROGRAM_NAME"
+            }
+        }
         if (hwnd != null) return hwnd
         if (isE2ERun() && isAliveOfGame()) {
             log.info { "SAFE_NATIVE_INPUT_WINDOW fallback=screen-coordinates game=$GAME_PROGRAM_NAME" }

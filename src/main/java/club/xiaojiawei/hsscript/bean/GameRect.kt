@@ -28,6 +28,16 @@ data class GameRect(
         return Point(pointX, pointY)
     }
 
+    /**
+     * Return a stable point well inside the rectangle.  Random edge points are
+     * useful for ordinary human-like clicks, but card-shaped controls often
+     * have transparent borders where Hearthstone does not register a click.
+     */
+    fun getCenterClickPos(): Point {
+        val (x, y, width, height) = getRelativeRect()
+        return Point((x + width / 2.0).toInt(), (y + height / 2.0).toInt())
+    }
+
     fun getRelativeRect(): Rect {
         val realH: Int = GAME_RECT.bottom - GAME_RECT.top
         val usableH = realH
@@ -65,6 +75,12 @@ data class GameRect(
         if (isCancel) cancel()
         showControlPos()
         GameUtil.leftButtonClick(getClickPos())
+    }
+
+    fun lClickCenter(isCancel: Boolean = true) {
+        if (isCancel) cancel()
+        showControlPos()
+        GameUtil.leftButtonClick(getCenterClickPos())
     }
 
     fun rClick() {

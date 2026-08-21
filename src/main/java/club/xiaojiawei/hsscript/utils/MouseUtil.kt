@@ -15,6 +15,8 @@ import club.xiaojiawei.hsscriptbase.util.RandomUtil
 import com.sun.jna.platform.win32.WinDef.HWND
 import com.sun.jna.platform.win32.User32
 import com.sun.jna.platform.win32.WinDef
+import com.sun.jna.platform.win32.WinUser
+import com.sun.jna.platform.win32.WinUser.SW_RESTORE
 import java.awt.Robot
 import java.awt.MouseInfo
 import java.awt.event.InputEvent
@@ -43,6 +45,16 @@ object MouseUtil {
         System.getProperty("hs.script.e2e.real-input") == "true" ||
             System.getProperty("hs.script.safe-native") == "true"
 
+    /**
+     * Java AWT Robot is useful as a safe fallback, but Hearthstone may ignore
+     * its desktop events when the client and JVM have different input
+     * integrity/focus state.  The supervised E2E runner can opt into the
+     * project's native click path, which is the same path used by normal
+     * gameplay, while keeping Robot as the default safe path.
+     */
+    private fun e2eNativeClickEnabled(): Boolean =
+        System.getProperty("hs.script.e2e.native-click") == "true"
+
     private fun hwndIsValid(hwnd: HWND?): Boolean =
         if (e2eInputEnabled()) hwnd != null else hwnd != null && User32.INSTANCE.IsWindow(hwnd)
 
@@ -67,8 +79,24 @@ object MouseUtil {
     private val e2eRobotLock = Any()
     private val e2eRobot: Robot by lazy { Robot() }
 
-    @Volatile
-    private var e2eRobotUsable = true
+    /**
+     * Robot sends input to the foreground window.  The script window can stay
+     * above Hearthstone while the game is loading, so a successful Robot
+     * mousePress is not enough evidence that Hearthstone received the click.
+     * Restore/activate the game immediately before each E2E click and keep
+     * the result in the trace so focus failures are distinguishable from bad
+     * coordinates.
+     */
+    private fun focusE2EWindow(hwnd: HWND): Boolean = runCatching {
+        User32.INSTANCE.ShowWindow(hwnd, SW_RESTORE)
+        User32.INSTANCE.BringWindowToTop(hwnd)
+        val focused = User32.INSTANCE.SetForegroundWindow(hwnd)
+        log.info { "E2E_INPUT_ROBOT_FOREGROUND_RESULT hwnd=$hwnd focused=$focused" }
+        focused
+    }.getOrElse { error ->
+        log.warn(error) { "E2E_INPUT_ROBOT_FOREGROUND_FAILED hwnd=$hwnd" }
+        false
+    }
 
     /**
      * The native EVENT path is useful for the normal injected runtime, but it
@@ -81,19 +109,20 @@ object MouseUtil {
         hwnd: HWND,
         buttonMask: Int = InputEvent.BUTTON1_DOWN_MASK,
     ): Boolean {
-        if (!e2eRobotUsable) {
-            log.warn { "E2E_INPUT_ROBOT_DISABLED reason=previous-timeout-or-failure" }
-            return false
-        }
-
         val task: Future<Boolean> = e2eRobotExecutor.submit<Boolean> {
             synchronized(e2eRobotLock) {
                 log.info { "E2E_INPUT_ROBOT_BEGIN client=(${pos.x},${pos.y}) hwnd=$hwnd" }
+                val foregroundFocused = focusE2EWindow(hwnd)
+                if (Thread.currentThread().isInterrupted) {
+                    log.info { "E2E_INPUT_ROBOT_CANCELLED_AFTER_FOCUS client=(${pos.x},${pos.y}) hwnd=$hwnd" }
+                    return@submit false
+                }
+                if (!foregroundFocused) {
+                    log.warn { "E2E_INPUT_ROBOT_FOREGROUND_UNCONFIRMED hwnd=$hwnd" }
+                }
                 // The E2E game is deliberately kept borderless/full-screen.
-                // Avoid JNA User32 calls in the real-input path entirely: a
-                // native window call can terminate the JVM without a Java
-                // exception or shutdown hook. Normal runs retain the legacy
-                // window-relative behavior below.
+                // Keep the coordinate conversion screen-relative after the
+                // foreground request; Hearthstone owns the full client area.
                 val windowRect = WinDef.RECT().apply {
                     left = 0
                     top = 0
@@ -108,10 +137,18 @@ object MouseUtil {
                     "E2E_INPUT_ROBOT_RECT client=(${pos.x},${pos.y}) screen=(${screenPoint.x},${screenPoint.y}) " +
                         "window=(${windowRect.left},${windowRect.top})-(${windowRect.right},${windowRect.bottom})"
                 }
-                log.info { "E2E_INPUT_ROBOT_FOREGROUND_SKIPPED hwnd=$hwnd" }
+                log.info { "E2E_INPUT_ROBOT_FOREGROUND_REQUESTED hwnd=$hwnd confirmed=$foregroundFocused" }
+                if (Thread.currentThread().isInterrupted) {
+                    log.info { "E2E_INPUT_ROBOT_CANCELLED_BEFORE_MOVE client=(${pos.x},${pos.y}) hwnd=$hwnd" }
+                    return@submit false
+                }
                 val sampleCount = moveRobotAlongCurve(e2eRobot, Point(screenPoint.x, screenPoint.y))
                 log.info {
                     "E2E_INPUT_ROBOT_MOVED screen=(${screenPoint.x},${screenPoint.y}) samples=$sampleCount"
+                }
+                if (Thread.currentThread().isInterrupted) {
+                    log.info { "E2E_INPUT_ROBOT_CANCELLED_BEFORE_PRESS client=(${pos.x},${pos.y}) hwnd=$hwnd" }
+                    return@submit false
                 }
                 e2eRobot.apply {
                     mousePress(buttonMask)
@@ -127,13 +164,15 @@ object MouseUtil {
         }
 
         return try {
-            task.get(2500, TimeUnit.MILLISECONDS)
+            // SetForegroundWindow may take several seconds while Battle.net or
+            // a Hearthstone transition owns the foreground lock.  A short
+            // timeout permanently disabled the Robot after one transient stall.
+            task.get(10000, TimeUnit.MILLISECONDS)
         } catch (error: TimeoutException) {
-            e2eRobotUsable = false
             task.cancel(true)
             log.error {
                 "E2E_INPUT_ROBOT_TIMEOUT client=(${pos.x},${pos.y}) hwnd=$hwnd; " +
-                    "disabling Robot without native fallback"
+                    "cancelled stale click; next click will retry"
             }
             false
         } catch (error: InterruptedException) {
@@ -158,13 +197,93 @@ object MouseUtil {
             }
             false
         } catch (error: ExecutionException) {
-            e2eRobotUsable = false
             task.cancel(true)
-            log.error(error) {
-                "E2E_INPUT_ROBOT_FAILED client=(${pos.x},${pos.y}) hwnd=$hwnd; disabling Robot"
-            }
+            log.error(error) { "E2E_INPUT_ROBOT_FAILED client=(${pos.x},${pos.y}) hwnd=$hwnd; next click will retry" }
             false
         }
+    }
+
+    /**
+     * Mulligan cards are selected by a hit-tested overlay. A long curved
+     * pointer path is useful for gameplay, but it adds an unnecessary race
+     * here: the overlay can repaint while the pointer is travelling and the
+     * game can ignore the eventual AWT event. Use a short, exact final move
+     * for this phase and record the OS-reported pointer position.
+     */
+    private fun clickMulliganWithE2ERobot(
+        pos: Point,
+        hwnd: HWND,
+    ): Boolean {
+        val task: Future<Boolean> = e2eRobotExecutor.submit<Boolean> {
+            synchronized(e2eRobotLock) {
+                log.info { "MULLIGAN_ROBOT_BEGIN target=(${pos.x},${pos.y}) hwnd=$hwnd" }
+                val focused = focusE2EWindow(hwnd)
+                if (!focused) log.warn { "MULLIGAN_ROBOT_FOREGROUND_UNCONFIRMED hwnd=$hwnd" }
+                if (Thread.currentThread().isInterrupted) return@submit false
+
+                e2eRobot.mouseMove(pos.x, pos.y)
+                e2eRobot.waitForIdle()
+                e2eRobot.delay(120)
+                val actual = MouseInfo.getPointerInfo()?.location
+                log.info {
+                    "MULLIGAN_ROBOT_POINTER target=(${pos.x},${pos.y}) actual=$actual focused=$focused"
+                }
+                if (Thread.currentThread().isInterrupted) return@submit false
+
+                // Use the same explicit absolute SendInput sequence as the
+                // normal E2E click path.  The mulligan overlay is a separate
+                // full-screen hit-test layer; the legacy mouse_event helper
+                // can move the cursor successfully while dropping the
+                // button transition before Unity sees it.
+                val sent = sendE2eWindowsClick(Point(pos.x, pos.y))
+                val after = MouseInfo.getPointerInfo()?.location
+                log.info {
+                    "MULLIGAN_SENDINPUT_CLICK_SENT target=(${pos.x},${pos.y}) " +
+                        "before=$actual after=$after accepted=$sent"
+                }
+                sent
+            }
+        }
+        return try {
+            task.get(5000, TimeUnit.MILLISECONDS)
+        } catch (error: TimeoutException) {
+            task.cancel(true)
+            log.error(error) { "MULLIGAN_ROBOT_TIMEOUT target=(${pos.x},${pos.y}) hwnd=$hwnd" }
+            false
+        } catch (error: InterruptedException) {
+            Thread.currentThread().interrupt()
+            task.cancel(true)
+            log.warn(error) { "MULLIGAN_ROBOT_INTERRUPTED target=(${pos.x},${pos.y}) hwnd=$hwnd" }
+            false
+        } catch (error: ExecutionException) {
+            log.error(error.cause ?: error) {
+                "MULLIGAN_ROBOT_FAILED target=(${pos.x},${pos.y}) hwnd=$hwnd"
+            }
+            false
+        } catch (error: CancellationException) {
+            log.warn(error) { "MULLIGAN_ROBOT_CANCELLED target=(${pos.x},${pos.y}) hwnd=$hwnd" }
+            false
+        }
+    }
+
+    /**
+     * The mulligan overlay can acknowledge SendInput without consuming it.
+     * Use the supervised desktop Robot path for that layer when the E2E
+     * harness requests it, so the selection can be verified visually.
+     */
+    fun leftButtonClickMulligan(pos: Point, hwnd: HWND?): Boolean {
+        if (!e2eInputEnabled() || hwnd == null ||
+            System.getProperty("hs.script.e2e.mulligan-robot") != "true"
+        ) {
+            leftButtonClick(pos, hwnd)
+            return true
+        }
+        val sent = clickMulliganWithE2ERobot(pos, hwnd)
+        log.info {
+            "MULLIGAN_INPUT_ROBOT_RESULT pos=(${pos.x},${pos.y}) hwnd=$hwnd accepted=$sent"
+        }
+        if (sent) savePos(pos)
+        return sent
     }
 
     /**
@@ -173,7 +292,12 @@ object MouseUtil {
      * Hearthstone UI, so use the real EVENT input path for the harness only.
      */
     private fun effectiveMouseMode(): Int =
-        if (System.getProperty("hs.script.e2e.real-input") == "true") {
+        if (e2eNativeClickEnabled()) {
+            // Native verification must use the configured helper mode.  The
+            // E2E Robot path needs EVENT, but forcing EVENT on the native
+            // helper makes MESSAGE-mode clicks no-ops in the Hearthstone hub.
+            ConfigExUtil.getMouseControlMode().code
+        } else if (System.getProperty("hs.script.e2e.real-input") == "true") {
             MouseControlModeEnum.EVENT.code
         } else {
             ConfigExUtil.getMouseControlMode().code
@@ -272,18 +396,98 @@ object MouseUtil {
         var previous = path.first()
         path.drop(1).forEach { point ->
             if (previous == point) return@forEach
-            CSystemDll.INSTANCE.simulateHumanMoveMouse(
-                previous.x,
-                previous.y,
-                point.x,
-                point.y,
-                hwnd,
-                mouseMovePauseStep,
-                mouseMode,
-            )
+            if (e2eNativeClickEnabled()) {
+                // The E2E runner intentionally uses the standard Win32 input
+                // API instead of the project's optional injected DLL.  The
+                // latter is disabled in safe-native mode, so its movement
+                // routine is a no-op and cannot provide a real cursor path.
+                User32.INSTANCE.SetCursorPos(point.x.toLong(), point.y.toLong())
+            } else {
+                CSystemDll.INSTANCE.simulateHumanMoveMouse(
+                    previous.x,
+                    previous.y,
+                    point.x,
+                    point.y,
+                    hwnd,
+                    mouseMovePauseStep,
+                    mouseMode,
+                )
+            }
             SystemUtil.delay(RandomUtil.getMouseStepDelay())
             previous = point
         }
+    }
+
+    /**
+     * Send a real Win32 mouse click through SendInput.  Unlike WM_* messages,
+     * SendInput is consumed by full-screen Unity clients such as Hearthstone.
+     *
+     * The previous implementation used SetCursorPos followed immediately by
+     * left-down/left-up.  That is enough for the normal board, but the
+     * full-screen mulligan overlay can ignore the click because it never sees
+     * a mouse-move event over the card.  Emit an explicit absolute move event,
+     * let the target process observe that hover, and only then send the button
+     * pair.  This mirrors the event sequence produced by a real pointer move
+     * and makes the selection visible (red X) before confirmation.
+     */
+    private fun sendE2eWindowsClick(screenPoint: Point): Boolean {
+        fun configureMouseInput(inputValue: WinUser.INPUT, flags: Int) {
+            inputValue.apply {
+                type = WinDef.DWORD(WinUser.INPUT.INPUT_MOUSE.toLong())
+                input.setType(WinUser.MOUSEINPUT::class.java)
+                input.mi = WinUser.MOUSEINPUT().apply {
+                    dx = WinDef.LONG(0)
+                    dy = WinDef.LONG(0)
+                    mouseData = WinDef.DWORD(0)
+                    dwFlags = WinDef.DWORD(flags.toLong())
+                    time = WinDef.DWORD(0)
+                }
+                input.write()
+                write()
+            }
+        }
+
+        fun sendOne(input: WinUser.INPUT): Boolean =
+            User32.INSTANCE.SendInput(
+                WinDef.DWORD(1),
+                arrayOf(input),
+                input.size(),
+            ).toInt() == 1
+
+        val screen = java.awt.Toolkit.getDefaultToolkit().screenSize
+        val normalizedX = (screenPoint.x.coerceIn(0, screen.width - 1) * 65535.0 /
+            max(1, screen.width - 1)).roundToInt()
+        val normalizedY = (screenPoint.y.coerceIn(0, screen.height - 1) * 65535.0 /
+            max(1, screen.height - 1)).roundToInt()
+
+        val move = WinUser.INPUT()
+        configureMouseInput(move, 0x0001 or 0x8000) // MOUSEEVENTF_MOVE | ABSOLUTE
+        move.input.mi.dx = WinDef.LONG(normalizedX.toLong())
+        move.input.mi.dy = WinDef.LONG(normalizedY.toLong())
+        move.input.write()
+        move.write()
+        if (!sendOne(move)) return false
+
+        // Give the full-screen overlay one frame to process the hover before
+        // the button events arrive.  An interrupted worker must not leave a
+        // half-click in flight.
+        try {
+            Thread.sleep(45)
+        } catch (error: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return false
+        }
+
+        @Suppress("UNCHECKED_CAST")
+        val buttons = WinUser.INPUT().toArray(2) as Array<WinUser.INPUT>
+        configureMouseInput(buttons[0], 0x0002) // MOUSEEVENTF_LEFTDOWN
+        configureMouseInput(buttons[1], 0x0004) // MOUSEEVENTF_LEFTUP
+        val sent = User32.INSTANCE.SendInput(
+            WinDef.DWORD(buttons.size.toLong()),
+            buttons,
+            buttons[0].size(),
+        ).toInt()
+        return sent == buttons.size
     }
 
     private fun moveRobotAlongCurve(robot: Robot, target: Point): Int {
@@ -318,11 +522,11 @@ object MouseUtil {
     ) {
         val environmentValid = validateEnv(hwnd)
         if (e2eInputEnabled()) {
-            log.info {
-                "E2E_INPUT_CLICK_ATTEMPT pos=(${pos.x},${pos.y}) hwnd=$hwnd hwndValid=${hwndIsValid(hwnd)} " +
-                    "foreground=skipped-native-check mode=$mouseMode working=${WorkTimeListener.working} " +
+                log.info {
+                    "E2E_INPUT_CLICK_ATTEMPT pos=(${pos.x},${pos.y}) hwnd=$hwnd hwndValid=${hwndIsValid(hwnd)} " +
+                    "foreground=robot-requested mode=$mouseMode working=${WorkTimeListener.working} " +
                     "mouseEnabled=${ConfigUtil.getBoolean(ConfigEnum.ENABLE_MOUSE)} envValid=$environmentValid"
-            }
+                }
         }
         if (!environmentValid) {
             if (e2eInputEnabled()) log.warn { "E2E_INPUT_CLICK_SKIPPED envValid=false pos=$pos hwnd=$hwnd" }
@@ -350,6 +554,30 @@ object MouseUtil {
             }
             try {
                 if (!WorkTimeListener.working && !ScriptStatus.testMode) return
+
+                if (e2eNativeClickEnabled() && hwnd != null) {
+                    try {
+                        val foregroundFocused = focusE2EWindow(hwnd)
+                        log.info {
+                            "E2E_INPUT_SENDINPUT_FOREGROUND hwnd=$hwnd confirmed=$foregroundFocused"
+                        }
+                        if (prevPoint != pos) {
+                            moveNativeAlongCurve(prevPoint, pos, hwnd, mouseMode)
+                        }
+                        val sent = sendE2eWindowsClick(pos)
+                        log.info {
+                            "E2E_INPUT_SENDINPUT_SENT pos=(${pos.x},${pos.y}) hwnd=$hwnd " +
+                                "mode=$mouseMode accepted=$sent"
+                        }
+                        savePos(pos)
+                        return
+                    } catch (error: Throwable) {
+                        log.error(error) {
+                            "E2E_INPUT_NATIVE_FAILED pos=(${pos.x},${pos.y}) hwnd=$hwnd"
+                        }
+                        return
+                    }
+                }
 
                 if (e2eInputEnabled() && hwnd != null && clickWithE2ERobot(pos, hwnd)) {
                     savePos(pos)

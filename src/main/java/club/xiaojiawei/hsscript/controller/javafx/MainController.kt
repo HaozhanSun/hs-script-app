@@ -297,20 +297,26 @@ class MainController : MainView() {
         }
 
         //        游戏局数监听
-        WarEx.warCountProperty.addListener { _, number: Number?, t1: Number ->
-            gameCount.text = WarEx.warCount.toString()
-            winningPercentage.text = (
-                    String.format(
-                        "%.1f",
-                        WarEx.winCount.toDouble() / WarEx.warCount * 100.0,
-                    ) + "%"
-                    )
-            gameTime.text = formatTime(WarEx.hangingTime)
-            exp.text = WarEx.hangingEXP.toString()
+        WarEx.warCountProperty.addListener { _, _, _ ->
+            // WarEx is updated by the Power.log listener pool.  Every
+            // control mutation must be marshalled to the JavaFX event
+            // thread; otherwise a game-end update throws from the listener
+            // pool and can make the script appear to close by itself.
+            runUI {
+                gameCount.text = WarEx.warCount.toString()
+                winningPercentage.text = (
+                        String.format(
+                            "%.1f",
+                            WarEx.winCount.toDouble() / WarEx.warCount * 100.0,
+                        ) + "%"
+                        )
+                gameTime.text = formatTime(WarEx.hangingTime)
+                exp.text = WarEx.hangingEXP.toString()
+            }
         }
         DeckStrategyManager.deckStrategies.addListener(
             SetChangeListener { _: SetChangeListener.Change<out DeckStrategy?>? ->
-                reloadRunMode()
+                runUI { reloadRunMode() }
             } as SetChangeListener<in DeckStrategy?>,
         )
         //        是否在下载中监听

@@ -413,13 +413,18 @@ class MainApplication : Application() {
     private fun launchService() {
         TaskManager.launch
         Core.launch
-        if (RuntimeSafety.safeNative) {
+        val enableE2eHotkeys = System.getProperty("hs.script.e2e.enable-hotkeys") == "true"
+        val e2eRun = System.getProperty("hs.script.e2e") == "true"
+        if (e2eRun && !enableE2eHotkeys) {
             // JIntellitype loads a native keyboard hook even when register()
             // later declines to register keys in E2E mode.  Keep that native
             // DLL out of the stability run so an external/native ExitProcess
             // cannot masquerade as a clean Java exit.
             log.info { "E2E运行：跳过JIntellitype全局热键初始化" }
         } else {
+            if (enableE2eHotkeys) {
+                log.info { "E2E运行：启用全局热键验证" }
+            }
             go { GlobalHotkeyListener.launch }
         }
         VersionListener.launch

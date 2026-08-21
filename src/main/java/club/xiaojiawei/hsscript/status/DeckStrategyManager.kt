@@ -67,9 +67,13 @@ object DeckStrategyManager {
     @Synchronized
     fun beginGame() {
         val configuredStrategy = configuredDeckStrategy()
-        if (!ConfigUtil.getBoolean(ConfigEnum.ALTERNATE_PLAY_SURRENDER)) {
+        val e2eAlternateDisabled = System.getProperty("hs.script.e2e.disable-alternate") == "true"
+        if (e2eAlternateDisabled || !ConfigUtil.getBoolean(ConfigEnum.ALTERNATE_PLAY_SURRENDER)) {
             activeGameStrategy = null
             lastSelectedGameNumber = -1
+            if (e2eAlternateDisabled) {
+                log.info { "E2E验证：暂时关闭打一投一，仅验证连续正常对局" }
+            }
             return
         }
 
@@ -101,6 +105,7 @@ object DeckStrategyManager {
      * limits continue to protect the run instead of silently disabling them.
      */
     fun isAlternateNormalGame(): Boolean {
+        if (System.getProperty("hs.script.e2e.disable-alternate") == "true") return false
         if (!ConfigUtil.getBoolean(ConfigEnum.ALTERNATE_PLAY_SURRENDER)) return false
         val surrenderStrategy = deckStrategies.firstOrNull { it.name() == "秒投策略" } ?: return false
         return activeGameStrategy != null && activeGameStrategy !== surrenderStrategy

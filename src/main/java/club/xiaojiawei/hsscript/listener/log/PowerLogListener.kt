@@ -30,11 +30,22 @@ object PowerLogListener :
     @Volatile
     var replayingExistingLog: Boolean = false
 
+    /**
+     * A Power.log result block contains a tail of repeated state/event lines
+     * after FINAL_GAMEOVER.  WarEx.reset() intentionally returns the model to
+     * FILL_DECK, so without a fence those stale lines are interpreted as the
+     * beginning of a new game and can repeatedly announce phase transitions.
+     * Only a real CREATE_GAME line is allowed to open the next game.
+     */
+    @Volatile
+    private var terminalTailFence = false
+
     private const val RESERVE_SIZE_B = 4 * 1024 * 1024
 
     override fun dealOldLog() {
         WarEx.reset()
         PowerLogUtil.resetPendingTagChanges()
+        terminalTailFence = false
 
         logFile?.let {
             if (System.getProperty("hs.script.e2e") == "true") {
@@ -66,6 +77,13 @@ object PowerLogListener :
         }
     }
 
+    /**
+     * Power.log has one shared cursor and WAR is one shared model. During
+     * replay/restart a scheduled callback can overlap with the replay pass;
+     * serialize the whole cursor/phase pass so a reset cannot be overwritten
+     * by a stale result callback.
+     */
+    @Synchronized
     override fun dealNewLog() {
         // During an E2E watchdog restart this method is also used to rebuild
         // the in-memory model from the beginning of Power.log.  The normal
@@ -89,7 +107,40 @@ object PowerLogListener :
         }
     }
 
+    @Synchronized
     private fun resolveLog(line: String) {
+        val startsNewGame = line.contains("CREATE_GAME")
+        if (terminalTailFence && !startsNewGame) {
+            if (log.isDebugEnabled()) {
+                log.debug { "忽略结算尾部事件，等待CREATE_GAME: $line" }
+            }
+            return
+        }
+        if (startsNewGame) {
+            if (terminalTailFence) {
+                log.info { "检测到新的CREATE_GAME，打开下一局日志输入" }
+            }
+            // A new CREATE_GAME can arrive while the previous result screen
+            // is still the active phase in the parser.  In that case the
+            // subsequent BEGIN_MULLIGAN/TURN lines would otherwise continue
+            // through GameOverPhaseStrategy and the UI can visibly enter a
+            // new game while the script remains in FILL_DECK/inWar=false.
+            // Reset the in-memory model at the boundary before dispatching
+            // the first line of the next game.  This is intentionally not a
+            // statistics reset: WarEx.reset() preserves the completed-game
+            // counters while clearing only the current game model.
+            if (war.currentPhase == WarPhaseEnum.GAME_OVER) {
+                log.info {
+                    "CREATE_GAME边界重置：上一局结算已结束，开始接管下一局"
+                }
+                WarEx.reset(print = false)
+                ReplaceCardPhaseStrategy.resetForNewGame()
+            }
+            terminalTailFence = false
+        }
+
+        val phaseBefore = war.currentPhase
+        val stepBefore = war.currentTurnStep
         when (war.currentPhase) {
             WarPhaseEnum.FILL_DECK -> {
                 WarPhaseEnum.FILL_DECK.phaseStrategy?.deal(line)
@@ -101,8 +152,34 @@ object PowerLogListener :
 
             else -> war.currentPhase.phaseStrategy?.deal(line)
         }
-        if (war.currentTurnStep == StepEnum.FINAL_GAMEOVER) {
+        // A GAME_OVER handler may have reset the war while consuming this
+        // line. Never re-apply the stale FINAL_GAMEOVER value after reset.
+        if (war.currentTurnStep == StepEnum.FINAL_GAMEOVER &&
+            war.currentPhase != WarPhaseEnum.FILL_DECK
+        ) {
             war.currentPhase = WarPhaseEnum.GAME_OVER
+        }
+        if (phaseBefore == WarPhaseEnum.GAME_OVER &&
+            stepBefore == StepEnum.FINAL_GAMEOVER &&
+            war.currentPhase == WarPhaseEnum.GAME_OVER
+        ) {
+            log.warn {
+                "PHASE_ANOMALY game-over callback left phase=GAME_OVER " +
+                "step=${war.currentTurnStep} inWar=${WarEx.inWar}"
+            }
+        }
+
+        // Set the fence only after the GAME_OVER strategy has consumed the
+        // terminal block and reset the in-memory war.  FINAL_GAMEOVER is
+        // announced before the following Power.log lines that contain the
+        // authoritative PLAYSTATE=LOST/WON.  Fencing as soon as that step is
+        // observed drops those lines, leaving the app stuck on the result
+        // screen with no result handler or continue click.
+        if (phaseBefore == WarPhaseEnum.GAME_OVER &&
+            war.currentPhase != WarPhaseEnum.GAME_OVER
+        ) {
+            terminalTailFence = true
+            log.info { "GAME_OVER_TAIL_FENCE enabled; awaiting next CREATE_GAME" }
         }
     }
 

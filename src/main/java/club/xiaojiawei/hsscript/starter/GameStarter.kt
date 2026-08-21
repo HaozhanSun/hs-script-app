@@ -35,6 +35,17 @@ class GameStarter : AbstractStarter() {
             next(gameHWND)
             return
         }
+        // Re-discover an already-open game before starting the retry loop.
+        // ScriptStatus is reset between launcher stages, so checking only the
+        // cached handle made a visible Hearthstone window look absent and
+        // triggered repeated launch attempts.
+        if (System.getProperty("hs.script.e2e") == "true") {
+            GameUtil.findGameHWND()?.let {
+                log.info { "E2E已发现现有炉石窗口，跳过重复启动" }
+                next(it)
+                return
+            }
+        }
         var startTime = System.currentTimeMillis()
         var firstLogLaunch = true
         var firstLogSecondaryLaunch = true
@@ -49,8 +60,18 @@ class GameStarter : AbstractStarter() {
                             startTime = -1L
                             EXTRA_THREAD_POOL.schedule({
                                 GameUtil.killGame(true)
-                                GameUtil.killLoginPlatform()
-                                GameUtil.killPlatform()
+                                if (System.getProperty("hs.script.e2e") == "true") {
+                                    // The E2E fallback cannot distinguish the
+                                    // user's Battle.net session from a process
+                                    // started by this attempt. Never terminate
+                                    // every Battle.net.exe during an automatic
+                                    // retry; doing so made the launcher look
+                                    // like it crashed and prevented recovery.
+                                    log.warn { "E2E启动重试：保留现有战网进程，不执行全量Battle.net终止" }
+                                } else {
+                                    GameUtil.killLoginPlatform()
+                                    GameUtil.killPlatform()
+                                }
                                 StarterConfig.starter.start()
                                 }, RandomUtil.getInteractionDelay(1000).toLong(), TimeUnit.MILLISECONDS)
                             stopTask()
