@@ -273,18 +273,22 @@ class MainController : MainView() {
 
         //        暂停状态监听
         PauseStatus.addChangeListener { _, _, t1: Boolean ->
-            if (t1) {
-                pauseToggleGroup.selectToggle(pauseButton)
-            } else {
-                pauseToggleGroup.selectToggle(startButton)
+            runUI {
+                if (t1) {
+                    pauseToggleGroup.selectToggle(pauseButton)
+                } else {
+                    pauseToggleGroup.selectToggle(startButton)
+                }
             }
         }
 //        工作状态监听
         WorkTimeListener.addWorkStatusListener { _, _, t1: Boolean ->
-            if (t1) {
-                accordion.expandedPane = titledPaneLog
-            } else {
-                accordion.expandedPane = titledPaneControl
+            runUI {
+                if (t1) {
+                    accordion.expandedPane = titledPaneLog
+                } else {
+                    accordion.expandedPane = titledPaneControl
+                }
             }
         }
 
