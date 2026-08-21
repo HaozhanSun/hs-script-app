@@ -8,6 +8,7 @@ import club.xiaojiawei.hsscript.status.PauseStatus
 import club.xiaojiawei.hsscript.utils.ConfigExUtil
 import club.xiaojiawei.hsscript.utils.ConfigUtil
 import club.xiaojiawei.hsscript.utils.SystemUtil
+import club.xiaojiawei.hsscript.utils.runUI
 import com.melloware.jintellitype.HotkeyListener
 import com.melloware.jintellitype.JIntellitype
 import com.melloware.jintellitype.JIntellitypeConstants
@@ -117,7 +118,10 @@ object GlobalHotkeyListener : HotkeyListener {
             log.info { "快捷键状态无需改变，脚本已经处于目标状态" }
             return
         }
-        Thread.ofVirtual().name(if (shouldPause) "Pause VThread" else "Start VThread").start {
+        // PauseStatus is JavaFX-bound and its listeners update ToggleButtons. The
+        // global-hotkey callback arrives on AWT's event thread, so the state change
+        // must be marshalled to the JavaFX application thread.
+        runUI {
             PauseStatus.isPause = shouldPause
         }
     }
