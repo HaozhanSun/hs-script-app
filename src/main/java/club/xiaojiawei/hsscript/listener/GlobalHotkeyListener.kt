@@ -11,6 +11,7 @@ import club.xiaojiawei.hsscript.utils.SystemUtil
 import com.melloware.jintellitype.HotkeyListener
 import com.melloware.jintellitype.JIntellitype
 import com.melloware.jintellitype.JIntellitypeConstants
+import java.awt.event.KeyEvent
 
 /**
  * 热键监听器
@@ -24,6 +25,12 @@ object GlobalHotkeyListener : HotkeyListener {
     private const val HOT_KEY_PAUSE = 222
 
     private const val HOT_KEY_CONSOLE = 333
+
+    /** Fixed, explicit start shortcut. Unlike the configurable toggle, this never toggles by accident. */
+    private const val HOT_KEY_START = 444
+
+    /** Fixed, explicit pause shortcut. Unlike the configurable toggle, this never resumes by accident. */
+    private const val HOT_KEY_PAUSE_ONLY = 555
 
     init {
         JIntellitype.getInstance().addHotKeyListener(this)
@@ -50,6 +57,9 @@ object GlobalHotkeyListener : HotkeyListener {
                     log.info { "开始/暂停热键：$it" }
                 }
             }
+            JIntellitype.getInstance().registerHotKey(HOT_KEY_START, 0, KeyEvent.VK_F1)
+            JIntellitype.getInstance().registerHotKey(HOT_KEY_PAUSE_ONLY, 0, KeyEvent.VK_F2)
+            log.info { "固定热键：F1开始脚本，F2暂停脚本" }
             if (ConfigUtil.getBoolean(ConfigEnum.ENABLE_CONSOLE_HOTKEY)){
                 val hotKey = HotKey(JIntellitypeConstants.MOD_ALT, 'A'.code)
                 JIntellitype.getInstance()
@@ -65,6 +75,8 @@ object GlobalHotkeyListener : HotkeyListener {
         if (JIntellitype.isJIntellitypeSupported()) {
             JIntellitype.getInstance().unregisterHotKey(HOT_KEY_PAUSE)
             JIntellitype.getInstance().unregisterHotKey(HOT_KEY_EXIT)
+            JIntellitype.getInstance().unregisterHotKey(HOT_KEY_START)
+            JIntellitype.getInstance().unregisterHotKey(HOT_KEY_PAUSE_ONLY)
         }
     }
 
@@ -82,22 +94,31 @@ object GlobalHotkeyListener : HotkeyListener {
             }
 
             HOT_KEY_PAUSE -> {
-                if (!PauseStatus.isPause) {
-                    log.info { "捕捉到热键,停止脚本" }
-                    Thread.ofVirtual().name("Pause VThread").start {
-                        PauseStatus.isPause = true
-                    }
-                } else {
-                    log.info { "捕捉到热键,开始脚本" }
-                    Thread.ofVirtual().name("Start VThread").start {
-                        PauseStatus.isPause = false
-                    }
-                }
+                setPauseFromHotkey(!PauseStatus.isPause, "捕捉到开始/暂停热键")
+            }
+
+            HOT_KEY_START -> {
+                setPauseFromHotkey(false, "捕捉到F1开始热键")
+            }
+
+            HOT_KEY_PAUSE_ONLY -> {
+                setPauseFromHotkey(true, "捕捉到F2暂停热键")
             }
 
             HOT_KEY_CONSOLE -> {
                 CSystemDll.INSTANCE.developer(true)
             }
+        }
+    }
+
+    private fun setPauseFromHotkey(shouldPause: Boolean, message: String) {
+        log.info { "$message，目标状态：${if (shouldPause) "暂停" else "开始"}" }
+        if (PauseStatus.isPause == shouldPause) {
+            log.info { "快捷键状态无需改变，脚本已经处于目标状态" }
+            return
+        }
+        Thread.ofVirtual().name(if (shouldPause) "Pause VThread" else "Start VThread").start {
+            PauseStatus.isPause = shouldPause
         }
     }
 
