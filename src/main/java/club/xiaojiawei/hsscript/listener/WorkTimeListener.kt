@@ -3,7 +3,10 @@ package club.xiaojiawei.hsscript.listener
 import club.xiaojiawei.hsscript.bean.WorkTimeRule
 import club.xiaojiawei.hsscript.bean.single.WarEx
 import club.xiaojiawei.hsscript.enums.WindowEnum
+import club.xiaojiawei.hsscript.status.DebugRunController
+import club.xiaojiawei.hsscript.status.DebugRunLease
 import club.xiaojiawei.hsscript.status.PauseStatus
+import club.xiaojiawei.hsscript.status.TaskManager
 import club.xiaojiawei.hsscript.status.WorkTimeStatus
 import club.xiaojiawei.hsscript.utils.SystemUtil
 import club.xiaojiawei.hsscript.utils.WindowUtil
@@ -114,6 +117,9 @@ object WorkTimeListener {
 
     var isDuringWorkDate = false
 
+    /** True only when the ordinary configured schedule contains the current time. */
+    private var scheduledDuringWorkDate = false
+
     /**
      * 是否处于工作中
      */
@@ -158,7 +164,21 @@ object WorkTimeListener {
      * @return 如果当前处于工作时间内，返回对应的WorkTimeRule；否则返回null
      */
     fun getCurrentWorkTimeRule(): WorkTimeRule? {
-        return if (isDuringWorkDate) currentWorkTimeRule else null
+        // Debug/Test Run only bypasses the gate. It must not make a preset
+        // rule appear active or change the normal preset's mode/deck/actions.
+        return if (scheduledDuringWorkDate) currentWorkTimeRule else null
+    }
+
+    fun isInsideConfiguredSchedule(): Boolean = scheduledDuringWorkDate
+
+    /** Called by DebugRunController after its monotonic lease expires. */
+    fun onDebugRunExpired() {
+        checkWork()
+        if (!scheduledDuringWorkDate) {
+            TaskManager.closeAllTasks()
+            if (workingProperty.get()) workingProperty.set(false)
+            log.info { "DEBUG_OVERRIDE_EXPIRED_WORK_STOP reason=lease-expired-outside-schedule" }
+        }
     }
 
     /**
@@ -234,7 +254,8 @@ object WorkTimeListener {
         val readOnlyWorkTimeSetting = WorkTimeStatus.readOnlyWorkTimeSetting()
         val dayIndex = LocalDate.now().dayOfWeek.value - 1
         if (dayIndex >= readOnlyWorkTimeSetting.size) {
-            isDuringWorkDate = false
+            scheduledDuringWorkDate = false
+            isDuringWorkDate = DebugRunController.isActive()
             currentWorkTimeRule = null
             prevClosestWorkTimeRule = null
             return
@@ -279,7 +300,8 @@ object WorkTimeListener {
             }
         }
 
-        isDuringWorkDate = canWork
+        scheduledDuringWorkDate = canWork
+        isDuringWorkDate = DebugRunLease.effectiveCanWork(canWork, DebugRunController.isActive())
         prevClosestWorkTimeRule = closestWorkTimeRule
 
         // 调试日志

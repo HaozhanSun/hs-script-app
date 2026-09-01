@@ -366,6 +366,9 @@ enum class ConfigEnum(
      */
     START_ON_OPEN(group = BEHAVIOR_CONFIG_GROUP, defaultValueInitializer = { FALSE_STR }),
 
+    /** Debug/test run preference; the live deadline is never persisted. */
+    DEBUG_RUN_MODE(group = DEV_CONFIG_GROUP, defaultValueInitializer = { FALSE_STR }),
+
     /**
      * 自动刷新游戏每日任务
      */
