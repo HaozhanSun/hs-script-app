@@ -51,3 +51,13 @@ test result.
 This checkpoint was not deployed or exercised against Hearthstone or
 Battle.net in this worktree. Real E2E, package creation, release manifests,
 launchers, and shortcuts remain pending the shared release window.
+
+## Current E2E gate from total control
+
+When this checkpoint is integrated and deployed, validation must use the same
+current build and evidence lineage for at least two consecutive valid games,
+with at least one current-player `PLAYSTATE=WON` result. The win may be
+outside the consecutive pair only if it remains in the same current-build
+lineage. Each game requires a fresh screenshot, authoritative `Power.log`,
+ledger entry, and PID/stability evidence. Any error log, exception, timeout,
+OCR/provider failure, `UNKNOWN`, or manual recovery invalidates the sequence.
